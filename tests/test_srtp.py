@@ -140,3 +140,17 @@ def test_unauthenticated_packet_does_not_move_roc():
         out = receiver.unprotect(_protect(sender, _hdr(seq), payload, 0))
         assert out[12:] == payload
     assert receiver.auth_failures == 1
+
+
+@pytest.mark.parametrize("suite", list(srtp.SUITES))
+def test_protect_matches_reference_and_tracks_roc(suite):
+    """protect() (for synthetic sources) agrees with the reference sealer,
+    including across a sequence wrap, and round-trips through unprotect()."""
+    key = _inline_for(suite)
+    tx, ref, rx = SRTPContext(suite, key), SRTPContext(suite, key), SRTPContext(suite, key)
+    payload = b"\x5a" * 160
+    for i, seq in enumerate(list(range(65530, 65536)) + list(range(0, 6))):
+        roc = 0 if seq >= 65530 else 1
+        sealed = tx.protect(_hdr(seq) + payload)
+        assert sealed == _protect(ref, _hdr(seq), payload, roc)
+        assert rx.unprotect(sealed)[12:] == payload

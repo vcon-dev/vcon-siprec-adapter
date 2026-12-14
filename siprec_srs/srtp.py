@@ -74,6 +74,7 @@ class SRTPContext:
         self._salt = _derive(master_key, master_salt, _LABEL_RTP_SALT, salt_len)
         # ssrc -> (roc, last_seq); RFC 3711 3.3.1 index estimation
         self._roc: Dict[int, Tuple[int, int]] = {}
+        self._tx_roc: Dict[int, Tuple[int, int]] = {}  # protect() side
         self.auth_failures = 0
 
     def same_key(self, suite: str, inline_key_b64: str) -> bool:
@@ -116,6 +117,35 @@ class SRTPContext:
         v, seq = index >> 16, index & 0xFFFF
         if last is None or (v, seq) > (roc, last):
             self._roc[ssrc] = (v, seq)
+
+    def protect(self, packet: bytes, roc: Optional[int] = None) -> bytes:
+        """Seal one plain RTP packet (sender side).
+
+        The SRS only ever receives; this exists so a synthetic SRC and the
+        tests can produce SRTP with the same code path's key schedule. The
+        rollover counter is tracked per SSRC from the sequence numbers sent,
+        unless `roc` is given.
+        """
+        b0 = packet[0]
+        seq = struct.unpack(">H", packet[2:4])[0]
+        ssrc = struct.unpack(">I", packet[8:12])[0]
+        if roc is None:
+            last_roc, last_seq = self._tx_roc.get(ssrc, (0, None))
+            roc = last_roc + 1 if last_seq is not None and last_seq - seq > 0x8000 \
+                else last_roc
+            self._tx_roc[ssrc] = (roc, seq)
+        header_len = 12 + (b0 & 0x0F) * 4
+        if (b0 >> 4) & 1:
+            ext_words = struct.unpack(">H", packet[header_len + 2:header_len + 4])[0]
+            header_len += 4 + ext_words * 4
+        index = (roc << 16) | seq
+        iv = ((int.from_bytes(self._salt, "big") << 16)
+              ^ (ssrc << 64) ^ (index << 16)).to_bytes(16, "big")
+        payload = packet[header_len:]
+        ks = _aes_cm_keystream(self._enc_key, iv, len(payload))
+        body = packet[:header_len] + bytes(a ^ b for a, b in zip(payload, ks))
+        tag = hmac.new(self._auth_key, body + struct.pack(">I", roc), sha1).digest()
+        return body + tag[:self.tag_len]
 
     def unprotect(self, packet: bytes) -> bytes:
         """Authenticate and decrypt one SRTP packet; return plain RTP."""
