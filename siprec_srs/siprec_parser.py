@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 # the core Party `uuid` field (cross-vCon identity).
 _PARTY_UUID_NS = _uuid.UUID("a7c9e5d2-1b3f-4e6a-8c0d-9f2e4b6a8c1d")
 
+_DIRECTIONS = ("sendonly", "recvonly", "sendrecv", "inactive")
+
 # RTP static payload type -> codec name (RFC 3551), for labelling.
 _STATIC_PT = {0: "PCMU", 8: "PCMA", 9: "G722"}
 
@@ -225,6 +227,7 @@ class SIPRECParser:
         """Return one dict per m=audio line: index, port, connection, codecs."""
         streams: List[Dict[str, Any]] = []
         session_conn = None
+        session_direction = None
         current: Optional[Dict[str, Any]] = None
 
         for raw in sdp.replace("\r\n", "\n").split("\n"):
@@ -247,12 +250,20 @@ class SIPRECParser:
                         "rtpmap": {},
                         "label": None,
                         "crypto": [],  # RFC 4568 a=crypto offers, in order
+                        "direction": None,  # RFC 3264 6.1; filled below
                     }
                     streams.append(current)
                 else:
                     current = None  # ignore non-audio media
             elif typ == "c" and current is not None:
                 current["connection"] = self._conn_addr(val)
+            elif typ == "a" and val in _DIRECTIONS:
+                # Media-level wins over session-level (RFC 4566 6). A hold is
+                # usually a re-offer that flips this to inactive.
+                if current is not None:
+                    current["direction"] = val
+                elif not streams:
+                    session_direction = val
             elif typ == "a" and current is not None:
                 rm = re.match(r"rtpmap:(\d+)\s+([^/]+)/(\d+)", val)
                 if rm:
@@ -271,6 +282,7 @@ class SIPRECParser:
         for s in streams:
             s["codec"] = self._primary_codec(s)
             s["codecs"] = payload_codecs(s)
+            s["direction"] = s["direction"] or session_direction or "sendrecv"
         return streams
 
     def _parse_crypto(self, val: str) -> Optional[Dict[str, Any]]:

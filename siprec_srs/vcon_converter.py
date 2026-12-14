@@ -303,6 +303,12 @@ class VConConverter:
                 if s.get('stream_id')
             }
             label_of_stream = {sid: s.get('label') for sid, s in streams_by_id.items()}
+            # Each stream's WAV begins at its first RTP packet, which is later
+            # than the INVITE; start the Dialog there so audio and time agree.
+            starts_fn = getattr(rtp_handler, "stream_start_times", None)
+            stream_starts = starts_fn() if callable(starts_fn) else {}
+            if not isinstance(stream_starts, dict):
+                stream_starts = {}
 
             # Sort streams for deterministic dialog ordering / party mapping.
             for stream_idx, (stream_id, audio_file_path) in enumerate(
@@ -334,9 +340,12 @@ class VConConverter:
                 else:
                     parties_for_stream = all_party_indices
 
+                dialog_start = stream_starts.get(stream_id)
+                if not isinstance(dialog_start, str) or not dialog_start:
+                    dialog_start = start_time
                 dialog_kwargs = dict(
                     type="recording",
-                    start=start_time,
+                    start=dialog_start,
                     parties=parties_for_stream,
                     mediatype=mime_type,
                     filename=Path(audio_file_path).name,
@@ -390,7 +399,7 @@ class VConConverter:
                     provenance["srtp_suite"] = stream_meta['srtp_answer'][1]
                 vcon.vcon_dict.setdefault("attachments", []).append({
                     "purpose": "stream_provenance",
-                    "start": start_time,
+                    "start": dialog_start,
                     "party": parties_for_stream[0] if parties_for_stream else 0,
                     "dialog": dialog_index,
                     "mediatype": "application/json",

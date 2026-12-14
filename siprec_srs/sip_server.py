@@ -119,6 +119,14 @@ class SIPRECSession:
         self.raw_answer_sdp = ""
         self.raw_rs_metadata = ""
 
+    def stream_start_times(self) -> Dict[str, str]:
+        """{stream_id: UTC time of the first packet}, for Dialog `start`."""
+        return {
+            sid: rec.first_packet_at
+            for sid, rec in self.recorders.items()
+            if rec.first_packet_at
+        }
+
     def get_audio_files(self) -> Dict[str, str]:
         """{stream_id: wav_path} for streams that captured >0 packets."""
         return {
@@ -484,8 +492,11 @@ class SIPRECServer:
                 known["crypto"] = stream["crypto"]
                 rec = session.recorders[known["stream_id"]]
                 self._setup_srtp(known, rec)
-                # A codec change arrives the same way; decode by the new map.
-                for k in ("payload_types", "rtpmap", "codecs", "codec"):
+                # A codec change or a hold (direction, port 0) arrives the
+                # same way; the recorder and its port stay, so the stream
+                # stays one recording.
+                for k in ("payload_types", "rtpmap", "codecs", "codec",
+                          "direction", "remote_port", "connection"):
                     known[k] = stream[k]
                 rec.payload_codecs = dict(stream["codecs"])
                 answer_media.append((known, known["local_rtp_port"]))
@@ -593,13 +604,28 @@ class SIPRECServer:
         Stores the answer's crypto line on the stream as `srtp_answer`
         (tag, suite, our key). RFC 4568 makes the answerer send its own key
         even though a recvonly SRS never transmits; the SRC ignores it.
+
+        On a re-offer (hold, resume) that repeats the key in use, the context
+        and our answer key are kept: rebuilding the context would drop its
+        rollover state. A different key is a rekey: the new context carries
+        the rollover state on and the old key stays briefly as a fallback.
         """
         if stream.get("profile") != "RTP/SAVP":
-            rec.srtp = None
+            rec.rekey(None)
             stream.pop("srtp_answer", None)
             return
         chosen = choose_crypto(stream["crypto"])  # guaranteed by _srtp_acceptable
-        rec.srtp = SRTPContext(chosen["suite"], chosen["key"])
+        if (rec.srtp is not None and stream.get("srtp_answer")
+                and rec.srtp.same_key(chosen["suite"], chosen["key"])):
+            tag, suite, our_key = stream["srtp_answer"]
+            stream["srtp_answer"] = (chosen["tag"], suite, our_key)
+            return
+        ctx = SRTPContext(chosen["suite"], chosen["key"])
+        if rec.srtp is None:
+            rec.srtp = ctx
+        else:
+            rec.rekey(ctx)
+            logger.info("stream %s: SRTP rekey (%s)", rec.stream_id, chosen["suite"])
         key_len, salt_len, _ = SUITES[chosen["suite"]]
         our_key = base64.b64encode(os.urandom(key_len + salt_len)).decode()
         stream["srtp_answer"] = (chosen["tag"], chosen["suite"], our_key)
@@ -683,12 +709,17 @@ class SIPRECServer:
                        if codecs.get(p) in ("PCMU", "PCMA")),
                       stream["payload_types"][0] if stream["payload_types"] else 0)
             name = codecs.get(pt) or {0: "PCMU", 8: "PCMA"}.get(pt, "PCMU")
+            # An m-line offered with port 0 is disabled and must be answered
+            # with port 0 (RFC 3264 6); the recorder stays bound in case a
+            # later re-offer brings the stream back.
+            if stream.get("remote_port") == 0:
+                port = 0
             lines.append(f"m=audio {port} {stream.get('profile', 'RTP/AVP')} {pt}")
             lines.append(f"a=rtpmap:{pt} {name}/8000")
             if stream.get("srtp_answer"):
                 tag, suite, key = stream["srtp_answer"]
                 lines.append(f"a=crypto:{tag} {suite} inline:{key}")
-            lines.append("a=recvonly")
+            lines.append(f"a={_answer_direction(stream.get('direction'))}")
             if stream.get("label"):
                 lines.append(f"a=label:{stream['label']}")
         return "\r\n".join(lines) + "\r\n"
@@ -716,6 +747,16 @@ class _UDPProtocol(asyncio.DatagramProtocol):
 
 
 _KEEPALIVE = object()  # sentinel: a CRLF keepalive on a stream transport
+
+
+def _answer_direction(offered: Optional[str]) -> str:
+    """RFC 3264 6.1 answer direction for a receive-only recorder.
+
+    We only ever receive, so `sendonly` and `sendrecv` are answered
+    `recvonly`. A stream offered `inactive` (the usual hold) or `recvonly`
+    (the SRC wants to receive, which we never send) is answered `inactive`.
+    """
+    return "inactive" if offered in ("inactive", "recvonly") else "recvonly"
 
 
 def _uri(header_value: str) -> str:

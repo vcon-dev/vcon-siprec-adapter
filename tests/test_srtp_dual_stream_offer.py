@@ -8,7 +8,8 @@ audio. Proves:
 * the answer has two `recvonly` SAVP m-lines, labels echoed, payload type 8
   answered as PCMU (not the static PCMA), and a fresh key per m-line;
 * each stream decrypts with its own key into its own WAV, decoded as mu-law;
-* telephone-event packets are counted and skipped, not written as audio;
+* telephone-event packets are counted and skipped, not written as audio,
+  and the time they cover is kept as silence;
 * no SDES key, offered or answered, appears anywhere in the emitted vCon.
 """
 
@@ -155,8 +156,13 @@ async def test_dual_sendonly_savp_offer_records_both_streams(tmp_path):
     for port, wav_path in by_port.items():
         with wave.open(wav_path) as w:
             pcm = w.readframes(w.getnframes())
-        assert pcm == audioop.ulaw2lin(sent[port], 2)
-        assert pcm != audioop.alaw2lin(sent[port], 2)
+        # The three telephone-event packets carry no audio, so their 60 ms
+        # (480 samples) is silence: the WAV stays on the RTP timeline.
+        audio = sent[port]
+        expected = (audioop.ulaw2lin(audio[:10 * 160], 2) + b"\x00\x00" * 480
+                    + audioop.ulaw2lin(audio[10 * 160:], 2))
+        assert pcm == expected
+        assert audioop.ulaw2lin(audio, 2) != audioop.alaw2lin(audio, 2)
 
     # ---- the vCon ----
     vcon = VConConverter(lawful_basis_config=cfg.lawful_basis,

@@ -65,12 +65,34 @@ class SRTPContext:
             raise SRTPError(f"{suite} needs {key_len + salt_len} key bytes, got {len(raw)}")
         master_key, master_salt = raw[:key_len], raw[key_len:]
         self.suite = suite
+        # Fingerprint of (suite, master key, salt), so a re-offer that repeats
+        # the same key can be told apart from a rekey without keeping the key
+        # itself around in a comparable form.
+        self.fingerprint = hmac.new(b"srtp-ctx", suite.encode() + raw, sha1).hexdigest()
         self._enc_key = _derive(master_key, master_salt, _LABEL_RTP_ENC, key_len)
         self._auth_key = _derive(master_key, master_salt, _LABEL_RTP_AUTH, 20)
         self._salt = _derive(master_key, master_salt, _LABEL_RTP_SALT, salt_len)
         # ssrc -> (roc, last_seq); RFC 3711 3.3.1 index estimation
         self._roc: Dict[int, Tuple[int, int]] = {}
         self.auth_failures = 0
+
+    def same_key(self, suite: str, inline_key_b64: str) -> bool:
+        """True if (suite, key) is the one this context was built from."""
+        raw = base64.b64decode(inline_key_b64 + "=" * (-len(inline_key_b64) % 4))
+        return hmac.compare_digest(
+            self.fingerprint,
+            hmac.new(b"srtp-ctx", suite.encode() + raw, sha1).hexdigest())
+
+    def inherit_rollover(self, previous: "SRTPContext") -> None:
+        """Continue the per-SSRC ROC and sequence state of an older context.
+
+        An SDES rekey changes the master key, not the sender's packet index:
+        the SSRC's rollover count carries on. Starting the new context at
+        ROC 0 would fail every packet once a call has passed 65536 packets
+        (about 21 minutes of 20 ms audio).
+        """
+        for ssrc, state in previous._roc.items():
+            self._roc.setdefault(ssrc, state)
 
     def _index(self, ssrc: int, seq: int) -> int:
         """RFC 3711 3.3.1 packet index guess. Pure: commits nothing."""

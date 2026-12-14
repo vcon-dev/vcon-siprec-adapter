@@ -15,7 +15,9 @@ import asyncio
 import errno
 import logging
 import struct
+import time
 import wave
+from datetime import datetime, timezone
 from typing import Dict, Optional, Tuple
 
 from .srtp import SRTPContext, SRTPError
@@ -32,6 +34,18 @@ logger = logging.getLogger(__name__)
 PT_PCMU = 0
 PT_PCMA = 8
 _STATIC_CODECS = {PT_PCMU: "PCMU", PT_PCMA: "PCMA"}
+
+# Gap filling. A gap the RTP timestamps and the wall clock agree on (within
+# _CLOCK_TOLERANCE) is filled from the timestamps, which are sample exact.
+# When they disagree, the sender's clock stopped or jumped (a hold during
+# which the SRC paused its timestamps, a new timestamp base on resume) and the
+# wall clock is used instead. With no timestamp to go on (first packet from a
+# new SSRC) a wall-clock gap shorter than _JITTER is treated as jitter.
+_CLOCK_TOLERANCE = 2.0   # seconds
+_JITTER = 0.2            # seconds
+# After a rekey, packets still sealed with the old key keep decrypting until
+# this many have authenticated under the new one.
+_REKEY_OVERLAP = 50
 
 # Sequence numbers remembered per SSRC for duplicate detection. Two seconds of
 # 20ms audio: long enough that a duplicate is not missed, short enough that a
@@ -101,6 +115,19 @@ class RTPRecorder:
         self._recent_seqs: Dict[int, Dict[int, None]] = {}
         self._transport: Optional[asyncio.BaseTransport] = None
         self._wave: Optional[wave.Wave_write] = None
+        # Timeline. The WAV is one continuous timeline from the first packet,
+        # so silence is written for gaps (hold, loss, skipped DTMF) rather
+        # than butting the audio on either side together.
+        self.first_packet_at: Optional[str] = None  # UTC ISO 8601
+        self.samples_written = 0
+        self.silence_samples = 0
+        self._t0: Optional[float] = None
+        self._last_ssrc: Optional[int] = None
+        self._next_ts: Dict[int, int] = {}
+        # SRTP rekey overlap: the context the current one replaced.
+        self._srtp_prev: Optional[SRTPContext] = None
+        self._srtp_new_ok = 0
+        self.srtp_auth_failures = 0
 
     async def start(self):
         """Bind the UDP socket and open the WAV writer."""
@@ -147,15 +174,51 @@ class RTPRecorder:
             f"no free RTP port in range {lo}-{hi} for {self.stream_id}"
         )
 
-    def handle_packet(self, data: bytes):
-        """Depacketize one RTP packet and append decoded PCM to the WAV."""
+    def rekey(self, ctx: Optional[SRTPContext]):
+        """Switch SRTP context mid-stream (re-offer with a new a=crypto key).
+
+        The new context continues the old one's rollover state, and the old
+        one stays as a fallback for packets the SRC sealed before it switched,
+        until the new key has proved itself on _REKEY_OVERLAP packets.
+        """
+        old = self.srtp
+        if ctx is not None and old is not None:
+            ctx.inherit_rollover(old)
+        self._srtp_prev = old if ctx is not None else None
+        self._srtp_new_ok = 0
+        self.srtp = ctx
+
+    def _unprotect(self, data: bytes) -> Optional[bytes]:
+        try:
+            out = self.srtp.unprotect(data)
+        except SRTPError as e:
+            if self._srtp_prev is not None:
+                try:
+                    return self._srtp_prev.unprotect(data)
+                except SRTPError:
+                    pass
+            self.srtp_auth_failures += 1
+            if self.srtp_auth_failures == 1:
+                logger.warning("stream %s: SRTP %s (further failures counted silently)",
+                               self.stream_id, e)
+            return None
+        if self._srtp_prev is not None:
+            self._srtp_new_ok += 1
+            if self._srtp_new_ok >= _REKEY_OVERLAP:
+                self._srtp_prev = None
+        return out
+
+    def handle_packet(self, data: bytes, now: Optional[float] = None):
+        """Depacketize one RTP packet and append decoded PCM to the WAV.
+
+        `now` is the arrival time (monotonic seconds); tests pass it to drive
+        the gap logic without sleeping.
+        """
+        if now is None:
+            now = time.monotonic()
         if self.srtp is not None:
-            try:
-                data = self.srtp.unprotect(data)
-            except SRTPError as e:
-                if self.srtp.auth_failures == 1:
-                    logger.warning("stream %s: SRTP %s (further failures counted silently)",
-                                   self.stream_id, e)
+            data = self._unprotect(data)
+            if data is None:
                 return
         if len(data) < 12:
             return
@@ -186,9 +249,52 @@ class RTPRecorder:
         pcm = self._decode(payload_type, payload)
         if pcm is None:
             return
+        samples = len(pcm) // 2
+        self._fill_gap(ssrc, struct.unpack(">I", data[4:8])[0], samples, now)
         self._wave.writeframes(pcm)
+        self.samples_written += samples
         self.packet_count += 1
         self.bytes_received += len(payload)
+
+    def _fill_gap(self, ssrc: int, ts: int, samples: int, now: float):
+        """Write silence so this packet lands where it belongs in time.
+
+        Two clocks say where that is. The RTP timestamp is exact while the
+        sender's clock runs on (loss, skipped telephone-event packets, a hold
+        during which the SRC kept its timestamps running). The wall clock is
+        the only witness when the SRC paused its timestamps over a hold,
+        jumped them, or resumed on a new SSRC. Only forward gaps are filled;
+        audio is never dropped to catch up.
+        """
+        if self._t0 is None:
+            self._t0 = now
+            self.first_packet_at = datetime.now(timezone.utc).isoformat()
+            self._last_ssrc = ssrc
+            self._next_ts[ssrc] = (ts + samples) & 0xFFFFFFFF
+            return
+        rate = self.sample_rate
+        # The first packet's start is the origin, and a packet's arrival time
+        # is (to within jitter) where its audio starts.
+        wall_gap = int((now - self._t0) * rate) - self.samples_written
+        rtp_gap = None
+        if ssrc == self._last_ssrc and ssrc in self._next_ts:
+            delta = (ts - self._next_ts[ssrc]) & 0xFFFFFFFF
+            rtp_gap = delta if delta < 0x80000000 else 0  # late packet: no gap
+        tolerance = int(_CLOCK_TOLERANCE * rate)
+        if rtp_gap is not None and abs(rtp_gap - wall_gap) <= tolerance:
+            pad = rtp_gap
+        elif rtp_gap is not None and wall_gap < rtp_gap:
+            # Timestamp ran ahead of real time: a new timestamp base, not a
+            # gap. Trust the wall clock (which says little or nothing).
+            pad = max(wall_gap, 0) if wall_gap > int(_JITTER * rate) else 0
+        else:
+            pad = wall_gap if wall_gap > int(_JITTER * rate) else 0
+        if pad > 0:
+            self._wave.writeframes(b"\x00\x00" * pad)
+            self.samples_written += pad
+            self.silence_samples += pad
+        self._last_ssrc = ssrc
+        self._next_ts[ssrc] = (ts + samples) & 0xFFFFFFFF
 
     def codec_for(self, payload_type: int) -> Optional[str]:
         """Encoding name for a payload type: offer rtpmap first, then static."""
@@ -295,7 +401,10 @@ class RTPRecorder:
             "skipped_payload_types": {str(pt): n
                                       for pt, n in self.skipped_counts.items()},
             "srtp": self.srtp.suite if self.srtp else None,
-            "srtp_auth_failures": self.srtp.auth_failures if self.srtp else 0,
+            "srtp_auth_failures": self.srtp_auth_failures,
+            "first_packet_at": self.first_packet_at,
+            "samples_written": self.samples_written,
+            "silence_samples": self.silence_samples,
         }
 
     @property
