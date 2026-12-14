@@ -215,7 +215,7 @@ class VConConverter:
 
         Core Party fields (core-05: name, tel, mailto, sip, did, uuid) are
         passed to the constructor. The SIP AOR is a core `sip` field, not a
-        `meta` hint (David Wang, 2026-09-06); the NetSapiens subscriber id is a
+        `meta` hint (partner feedback, 2026-09-06); the NetSapiens subscriber id is a
         core `did`, and its derived stable id a core `uuid`. Only the genuinely
         non-spec hints (role, domain, internal id) remain in `party.meta`, which
         is an extension-only field.

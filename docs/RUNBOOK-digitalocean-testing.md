@@ -1,7 +1,7 @@
 # Runbook — SIPREC adapter test target on DigitalOcean
 
 Independent, copy-pasteable runbook for standing up the `vcon-siprec-adapter`
-SRS on a DigitalOcean droplet as the target for David's SIPREC source, and
+SRS on a DigitalOcean droplet as the target for the partner's SIPREC source, and
 tearing it back down. Everything is `doctl` / `ssh` from the command line.
 
 - Owner: Thomas Howe (`thomas.howe@strolid.com`, doctl already authed)
@@ -23,8 +23,8 @@ export DO_SIZE=s-2vcpu-2gb          # enough RAM to build pjsua2 image
 export DO_IMAGE=ubuntu-24-04-x64
 export DROPLET=siprec-test
 export SSH_KEY_NAME=thomas-ed25519  # name as it appears in `doctl compute ssh-key list`
-export DAVID_1="132.226.155.215/32"
-export DAVID_2="129.153.104.169/32"
+export PARTNER_IP_1="132.226.155.215/32"
+export PARTNER_IP_2="129.153.104.169/32"
 export ADMIN_IP="$(curl -s https://ifconfig.me)/32"   # your current public IP, for metrics access
 ```
 
@@ -45,18 +45,18 @@ doctl compute droplet create "$DROPLET" \
   --ssh-keys "$SSH_KEY_ID" --wait
 
 export DROPLET_IP=$(doctl compute droplet get "$DROPLET" --format PublicIPv4 --no-header)
-echo "Target address for David: ${DROPLET_IP}:5061 (TLS)"
+echo "Target address for the partner: ${DROPLET_IP}:5061 (TLS)"
 ```
 
-## 3. Cloud firewall (lock inbound to David + you)
+## 3. Cloud firewall (lock inbound to the partner + you)
 
 ```bash
 doctl compute firewall create \
   --name "${DROPLET}-fw" \
   --droplet-ids "$(doctl compute droplet get "$DROPLET" --format ID --no-header)" \
   --inbound-rules "\
-protocol:tcp,ports:5061,address:${DAVID_1},address:${DAVID_2} \
-protocol:udp,ports:10000-20000,address:${DAVID_1},address:${DAVID_2} \
+protocol:tcp,ports:5061,address:${PARTNER_IP_1},address:${PARTNER_IP_2} \
+protocol:udp,ports:10000-20000,address:${PARTNER_IP_1},address:${PARTNER_IP_2} \
 protocol:tcp,ports:8080,address:${ADMIN_IP} \
 protocol:tcp,ports:22,address:${ADMIN_IP}" \
   --outbound-rules "\
@@ -65,8 +65,8 @@ protocol:udp,ports:all,address:0.0.0.0/0,address:::/0 \
 protocol:icmp,address:0.0.0.0/0,address:::/0"
 ```
 
-- `5061/tcp` — SIP over TLS, David's IPs only.
-- `10000-20000/udp` — RTP media, David's IPs only. (pjsua2 negotiates media
+- `5061/tcp` — SIP over TLS, the partner's IPs only.
+- `10000-20000/udp` — RTP media, the partner's IPs only. (pjsua2 negotiates media
   ports in this range; widen if capture logs show ports outside it.)
 - `8080/tcp` — health/metrics, your admin IP only.
 - `22/tcp` — SSH, your admin IP only.
@@ -117,7 +117,7 @@ health:
 ```
 
 Grab a throwaway webhook URL from https://webhook.site (this is the "webhook
-sink" we promised David) and paste it above.
+sink" we promised the partner) and paste it above.
 
 ## 6. Run (host networking so RTP ports aren't mapped)
 
@@ -149,17 +149,17 @@ docker logs -f siprec-srs   # watch for "listening" on 5061
 curl http://$DROPLET_IP:8080/healthz
 curl http://$DROPLET_IP:8080/metrics | grep siprec_webhook
 
-# After David sends a test call, on the droplet:
+# After the partner sends a test call, on the droplet:
 ls -la vcons/                       # a {timestamp}_{call_id}.vcon.json appears
 docker logs siprec-srs | tail -50   # RTP capture + vCon emit
 ```
 
-Deliverables to David after a good test call:
+Deliverables to the partner after a good test call:
 1. Metrics URL: `http://$DROPLET_IP:8080/metrics` (from an allowed IP)
-2. The webhook.site sink URL (he can watch vCons land live)
+2. The webhook.site sink URL (they can watch vCons land live)
 3. A sample `vcons/*.vcon.json` file
 
-## 8. Give David the target
+## 8. Give the partner the target
 
 ```
 Target: <DROPLET_IP>:5061
@@ -184,7 +184,7 @@ doctl compute droplet delete "$DROPLET" --force
   offers if a test must prove encryption. Firewall/port range unchanged.
 - **RTP port range is an assumption** (`10000-20000/udp`). If capture fails,
   check `docker logs` for the actual negotiated ports and widen the firewall.
-- **Self-signed TLS cert.** Fine for testing; David's side must not verify the
+- **Self-signed TLS cert.** Fine for testing; the partner's side must not verify the
   chain (or import our cert). Real cert before anything production.
 - **8080 has no auth.** Firewall is the only control — keep it pinned to admin
   IPs.
@@ -197,7 +197,7 @@ doctl compute droplet delete "$DROPLET" --force
 - Firewall: `siprec-test-fw`, ID `c528a3b7-328e-44b1-a95e-ff782deca77d`.
 - Admin IP allowlisted at provisioning: `172.58.167.173/32` (mobile — if SSH or
   :8080 stops working, re-add your current IP to the firewall).
-- **Target for David: `138.197.42.97:5061`, TLS, plain RTP.**
+- **Target for the partner: `138.197.42.97:5061`, TLS, plain RTP.**
 
 Teardown when done:
 ```bash
@@ -227,7 +227,7 @@ doctl compute droplet delete siprec-test --force
   pjproject's swig python build does `from distutils.core import setup` ->
   `pip install setuptools` before the swig make. Rebuild in progress.
 - 2026-07-19 — observation: pjproject build links `-lsrtp`, so the pjsip stack
-  bundles SRTP. The SRTP gap David asked about is app-level wiring in
+  bundles SRTP. The SRTP gap the partner asked about is app-level wiring in
   sip_server.py, not a missing media stack. Future work item, not this test.
 - 2026-07-19 — image built; deployed via `docker run --network host`. Health
   server on :8080 comes up. Found the **live SIP path had never worked** —
@@ -249,7 +249,7 @@ doctl compute droplet delete siprec-test --force
 - 2026-07-19 — **SMOKE TEST GREEN.** After libssl-dev rebuild: "SIPREC server
   started successfully / Listening on UDP:5060, TCP:5060, TLS:5061". `ss`
   confirms 5060 + 5061 bound. `/healthz` returns `{"status":"ok"}` externally
-  from admin IP. 5061 correctly refuses the admin IP (firewalled to David only)
+  from admin IP. 5061 correctly refuses the admin IP (firewalled to the partner only)
   — verified by a blocked `nc`. Target `138.197.42.97:5061` is LIVE.
 - 2026-07-20 — sipp shakeout (installed `sip-tester`, sent 1 INVITE at
   loopback UDP:5060). Result: **call path does not work.** SRS never logged an
@@ -281,7 +281,7 @@ doctl compute droplet delete siprec-test --force
   builds in seconds (Dockerfile no longer builds pjproject), in-container test
   passes, live container up on the new image. Target `138.197.42.97:5061`
   now actually captures.
-- REMAINING before David: real-SBC interop is unproven (my test uses a
+- REMAINING before the partner: real-SBC interop is unproven (my test uses a
   synthetic client; Oracle SBC may differ on Via/rport, multipart ordering,
   re-INVITE, TLS client behavior). Flip webhooks on + set a webhook.site sink
   for the live test. Commit the rewrite (currently only on the droplet + local

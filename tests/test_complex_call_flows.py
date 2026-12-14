@@ -25,7 +25,7 @@ from siprec_srs.sip_server import SIPRECServer
 
 GROUP = "b11bd6bad68bb9e3dd2e2d727d39526e"
 # Participant ids in the shape metadata 1.1 uses: the leg's SIP Call-ID, not a
-# system user id. David Wang, 2026-07-29.
+# system user id. Per the partner, 2026-07-29.
 P_ALICE = "20260729164412058133-0018491486ec5db64acd5aca455acfe8"
 P_BOB = "20260729164413058137-0018491486ec5db64acd5aca455acfe9"
 P_CAROL = "20260729164500058200-0018491486ec5db64acd5aca455acff0"
@@ -35,7 +35,7 @@ def _metadata(*participants, streams=(("1", P_ALICE), ("2", P_BOB)), ext=None):
     """rs-metadata with explicit stream/participant associations."""
     who = "".join(
         f'<participant participant_id="{pid}">'
-        f'<nameID aor="sip:{name.lower()}@dwang.netsapiens.com">'
+        f'<nameID aor="sip:{name.lower()}@pbx.example.com">'
         f'<name>{name}</name></nameID></participant>'
         for pid, name in participants
     )

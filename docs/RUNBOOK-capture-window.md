@@ -1,6 +1,6 @@
 # RUNBOOK: RTP capture window (NetSapiens interop)
 
-For the live window with David Wang (Crexendo/NetSapiens). Goal: find out which
+For the live window with the partner (Crexendo/NetSapiens). Goal: find out which
 source IP NetSapiens RTP actually arrives from, then lock the firewall to it.
 
 Companion to `RUNBOOK-digitalocean-testing.md` (provisioning). Linear CON-701.
@@ -12,8 +12,8 @@ The first failure was ours: recorders bound OS-ephemeral ports outside the
 firewall's `10000-20000/udp` range (fixed in `e40fac5`). The second still
 captured nothing.
 
-David's instance is in Oracle Cloud behind NAT. He confirmed 2026-07-25 that
-SIP and RTP leave his compute instance from the same IP, but he has no control
+The partner's instance is in Oracle Cloud behind NAT. They confirmed 2026-07-25 that
+SIP and RTP leave their compute instance from the same IP, but they have no control
 over the WAN translation:
 
 > Both SIP RTP should be sourced from the same IP when they leave our compute
@@ -42,7 +42,7 @@ them.** That is the whole reason this window exists. The ports must be opened
 > - If the wildcard rule was already in place for the **2026-07-22** call, then
 >   the cloud firewall did not drop that media, the NAT-egress theory does not
 >   explain the failure, and the fault is below the firewall (app not binding
->   the advertised ports, or media never leaving David's side).
+>   the advertised ports, or media never leaving the partner's side).
 > - If it was added after that call, the theory still stands and is simply
 >   untested.
 >
@@ -59,7 +59,7 @@ them.** That is the whole reason this window exists. The ports must be opened
 | Cloud firewall ID | `c528a3b7-328e-44b1-a95e-ff782deca77d` |
 | SIP | `5061/tcp` TLS, `sip:srs@siprec.vconic.com` |
 | RTP range | `10000-20000/udp` (`rtp.port_range_start`/`_end` in `config.yaml`, same as the RTPConfig default) |
-| David signaling IPs | `132.226.155.215`, `129.153.104.169` |
+| Partner signaling IPs | `132.226.155.215`, `129.153.104.169` |
 | Expected media | plain RTP, G.711 PCMU/PCMA, two streams |
 
 Set once per shell:
@@ -67,8 +67,8 @@ Set once per shell:
 ```bash
 export FW=c528a3b7-328e-44b1-a95e-ff782deca77d
 export DROPLET_IP=138.197.42.97
-export DAVID_1=132.226.155.215
-export DAVID_2=129.153.104.169
+export PARTNER_IP_1=132.226.155.215
+export PARTNER_IP_2=129.153.104.169
 ```
 
 > **Admin IP churn.** SSH and `:8080` are allowlisted to one admin IP and the
@@ -81,7 +81,7 @@ export DAVID_2=129.153.104.169
 >   "protocol:tcp,ports:22,address:${MY_IP}/32 protocol:tcp,ports:8080,address:${MY_IP}/32"
 > ```
 
-## 1. Before the window (do this early, not while David waits)
+## 1. Before the window (do this early, not while the partner waits)
 
 **SSH was timing out on 2026-07-28** from this laptop — the admin-IP churn
 above. Fix that first; everything else in this runbook needs a shell on the
@@ -96,7 +96,7 @@ ssh root@$DROPLET_IP 'docker ps --format "{{.Names}} {{.Status}}"; curl -s local
 ```
 
 If the container is not running, nothing else in this runbook will produce a
-recording, and a zero-RTP result would prove nothing about David's side.
+recording, and a zero-RTP result would prove nothing about the partner's side.
 
 ## 2. Confirm media is open to any source
 
@@ -109,7 +109,7 @@ doctl compute firewall get $FW --format InboundRules | tr ' ' '\n' | grep '10000
 ```
 
 Expect a line containing `address:0.0.0.0/0`. If it is absent, add it — this
-is the one step that must happen before David dials:
+is the one step that must happen before the partner dials:
 
 ```bash
 doctl compute firewall add-rules $FW --inbound-rules \
@@ -146,14 +146,14 @@ ssh root@$DROPLET_IP 'tcpdump -n -r /root/capture-*.pcap | awk "{print \$3}" | c
 
 Three possible outcomes, and what each means:
 
-- **A source IP that is not `$DAVID_1`/`$DAVID_2`** — theory confirmed. That
+- **A source IP that is not `$PARTNER_IP_1`/`$PARTNER_IP_2`** — theory confirmed. That
   address is the Oracle NAT egress. Go to step 5.
-- **Source IP *is* one of David's two** — theory wrong, and the problem is
+- **Source IP *is* one of the partner's two** — theory wrong, and the problem is
   below the firewall. Check the app actually bound the ports it advertised:
   `docker logs <container> | grep -i "bind\|rtp\|port"`, and compare against
   the SDP answer in the 200 OK.
-- **No packets at all** — media is not leaving his side, or is being dropped
-  before us. Send him the pcap timestamp and ask for his egress capture.
+- **No packets at all** — media is not leaving their side, or is being dropped
+  before us. Send them the pcap timestamp and ask for their egress capture.
 
 ## 5. Re-lock immediately after the call
 
@@ -173,7 +173,7 @@ doctl compute firewall get $FW --format InboundRules
 ```
 
 If the capture showed a NAT pool rather than a single address, allowlist the
-range David confirms, not a guess inferred from one call.
+range the partner confirms, not a guess inferred from one call.
 
 ## 6. Confirm the capture produced a vCon
 
@@ -184,7 +184,7 @@ curl -s http://$DROPLET_IP:8080/metrics   # from the admin IP
 
 Then verify the vCon itself, which is what actually proves interop:
 
-- two parties, names from rs-metadata (David's test users are Star Wars names)
+- two parties, names from rs-metadata (the partner's test users are Star Wars names)
 - one audio dialog per stream with non-zero duration
 - `session_metadata` attachment carrying the `vendor_extension` block with the
   real numbers (`callingPartyNumber` / `calledPartyNumber`)
@@ -194,16 +194,16 @@ Then verify the vCon itself, which is what actually proves interop:
   parser is schema-agnostic and should carry the new fields through, but that
   has only been proven against a synthetic 1.1 sample.
 
-## 7. Evidence for David
+## 7. Evidence for the partner
 
 Promised in the 2026-07-20 mail: a metrics/health readout, a sample of the
 recording as a vCon JSON object, and optionally a live webhook endpoint. Also
-still open: our test certificate, if he prefers pinning to disabling chain
+still open: our test certificate, if they prefer pinning to disabling chain
 validation.
 
 ## Rollback (abort at any point)
 
-Removes only the wildcard rule; the narrow David-only rules are untouched.
+Removes only the wildcard rule; the narrow partner-only rules are untouched.
 
 ```bash
 doctl compute firewall remove-rules $FW --inbound-rules \

@@ -134,7 +134,7 @@ def enrich_participants_from_vendor(
 ) -> List[Dict[str, Any]]:
     """Fold NetSapiens per-party extension fields onto the RFC 7865 parties.
 
-    Closes the gap David Wang raised (2026-09-06): the standard `<participant>`
+    Closes the gap a partner raised (2026-09-06): the standard `<participant>`
     block carries only name + AOR, so the real dialable number, the cross-domain
     subscriber id, and a formal home for the AOR never reach the Party object.
     NetSapiens 1.1 adds `calledParty` / `callingParty` elements keyed by the same
@@ -428,7 +428,7 @@ class SIPRECParser:
         These sit outside the vendor extension, so `parse_vendor_extension`
         never sees them, and they are the only thing tying a sequence of
         SIPREC sessions together. NetSapiens closes a session and opens a new
-        one whenever the parties change (David Wang, 2026-07-29), so an
+        one whenever the parties change (per the partner, 2026-07-29), so an
         attended transfer arrives as three separate dialogs sharing a
         `group_id` with an incrementing `groupSeq`. Without these keys the
         three are unrelatable.

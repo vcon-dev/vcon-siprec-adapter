@@ -128,7 +128,7 @@ class TestSpecCompliance:
 
     def test_core_sip_did_uuid_map_from_netsapiens_fields(self):
         """AOR -> core `sip`, NetSapiens uid -> core `did` + derived core
-        `uuid` (David Wang, 2026-09-06). These are core Party fields, not meta."""
+        `uuid` (partner feedback, 2026-09-06). These are core Party fields, not meta."""
         participants = [{
             'id': 'p1', 'name': 'Boba Fett',
             'uri': 'sip:1002@vbox.netsapiens.com',

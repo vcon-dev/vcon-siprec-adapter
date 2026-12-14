@@ -99,8 +99,8 @@ pjsua2 for receive, items 1 and 3 change shape.
 
 - rs-metadata extraction is the real unknown; 3c may flip the architecture.
 - SRTP: pjproject links `-lsrtp`, so pjmedia can do SRTP later — but only if we
-  stay on pjsua2 for media. Factor into the 3c decision (David asked for SRTP).
-- Self-signed TLS: David's side must not verify the chain, or import our cert.
+  stay on pjsua2 for media. Factor into the 3c decision (the partner asked for SRTP).
+- Self-signed TLS: the partner's side must not verify the chain, or import our cert.
 
 ## Not in scope here
 

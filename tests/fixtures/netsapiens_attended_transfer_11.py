@@ -1,12 +1,13 @@
 """NetSapiens metadata 1.1: a real attended transfer, as three SIPREC sessions.
 
-Verbatim from David Wang, 2026-07-29 20:36 UTC. The call was:
+Verbatim from the partner, 2026-07-29 20:36 UTC, except that the tenant
+domain is replaced by the placeholder `pbx.example.com`. The call was:
 
     1001 (Din Djarin) called 1002 (Boba Fett), who answered
     1002 made a consultation call to 1006 (Obi Wan Kenobi), who answered
     post transfer, 1001 was talking with 1006
 
-The mechanism matters more than the payload. David, 2026-07-29 20:07 UTC:
+The mechanism matters more than the payload. The partner, 2026-07-29 20:07 UTC:
 
     "Our side closes the existing SIPREC session start a new SIPREC session
     upon changes in the parties. However, these sequence of SIPREC session
@@ -33,12 +34,12 @@ INITIAL = """<recording xmlns="urn:ietf:params:xml:ns:recording:1">
     <sipSessionID>58cc3154ca0bdd2b0efbf9a04139526e;remote=20260729201719000629-0018491486ec5db64acd5aca455acfe8</sipSessionID>
   </session>
   <participant participant_id="58cc3154ca0bdd2b0efbf9a04139526e">
-    <nameID aor="sip:1001@dwang.netsapiens.com">
+    <nameID aor="sip:1001@pbx.example.com">
       <name>Din Djarin</name>
     </nameID>
   </participant>
   <participant participant_id="20260729201719000629-0018491486ec5db64acd5aca455acfe8">
-    <nameID aor="sip:1002@dwang.netsapiens.com">
+    <nameID aor="sip:1002@pbx.example.com">
       <name>Boba Fett</name>
     </nameID>
   </participant>
@@ -61,34 +62,34 @@ INITIAL = """<recording xmlns="urn:ietf:params:xml:ns:recording:1">
   <netsapiensExtension xmlns="http://schema.netsapiens.com/netsapiensSipRec" version="1.1">
     <groupSeq>0</groupSeq>
     <serviceProviderID>tenant_1_23584</serviceProviderID>
-    <user userID="1001@dwang.netsapiens.com">
+    <user userID="1001@pbx.example.com">
       <resellerID>NetSapiens</resellerID>
       <site>Mandalore</site>
       <department>Marketing</department>
       <callType>origCall</callType>
     </user>
-    <user userID="1002@dwang.netsapiens.com">
+    <user userID="1002@pbx.example.com">
       <resellerID>NetSapiens</resellerID>
       <site>San Diego</site>
       <department>Engineering</department>
       <callType>termCall</callType>
     </user>
     <callingParty participant_id="58cc3154ca0bdd2b0efbf9a04139526e">
-      <nameID aor="sip:1001@dwang.netsapiens.com">
-        <uid>1001@dwang.netsapiens.com</uid>
+      <nameID aor="sip:1001@pbx.example.com">
+        <uid>1001@pbx.example.com</uid>
         <name>Din Djarin</name>
       </nameID>
       <number>8587641001</number>
     </callingParty>
     <calledParty participant_id="20260729201719000629-0018491486ec5db64acd5aca455acfe8">
-      <nameID aor="sip:1002@dwang.netsapiens.com">
-        <uid>1002@dwang.netsapiens.com</uid>
+      <nameID aor="sip:1002@pbx.example.com">
+        <uid>1002@pbx.example.com</uid>
         <name>Boba Fett</name>
       </nameID>
       <number>8587641002</number>
     </calledParty>
     <byAction>ForwardSRing</byAction>
-    <byUserID>1002@dwang.netsapiens.com</byUserID>
+    <byUserID>1002@pbx.example.com</byUserID>
   </netsapiensExtension>
 </recording>"""
 
@@ -104,12 +105,12 @@ CONSULTATION = """<recording xmlns="urn:ietf:params:xml:ns:recording:1">
     <sipSessionID>5ed05251-7abca882-e05368bf@192.168.0.245;remote=20260729201738000654-0018491486ec5db64acd5aca455acfe8</sipSessionID>
   </session>
   <participant participant_id="5ed05251-7abca882-e05368bf@192.168.0.245">
-    <nameID aor="sip:1002@dwang.netsapiens.com">
+    <nameID aor="sip:1002@pbx.example.com">
       <name>Boba Fett</name>
     </nameID>
   </participant>
   <participant participant_id="20260729201738000654-0018491486ec5db64acd5aca455acfe8">
-    <nameID aor="sip:1006@dwang.netsapiens.com">
+    <nameID aor="sip:1006@pbx.example.com">
       <name>Obi Wan Kenobi</name>
     </nameID>
   </participant>
@@ -132,28 +133,28 @@ CONSULTATION = """<recording xmlns="urn:ietf:params:xml:ns:recording:1">
   <netsapiensExtension xmlns="http://schema.netsapiens.com/netsapiensSipRec" version="1.1">
     <groupSeq>0</groupSeq>
     <serviceProviderID>tenant_1_23584</serviceProviderID>
-    <user userID="1002@dwang.netsapiens.com">
+    <user userID="1002@pbx.example.com">
       <resellerID>NetSapiens</resellerID>
       <site>San Diego</site>
       <department>Engineering</department>
       <callType>origCall</callType>
     </user>
     <callingParty participant_id="5ed05251-7abca882-e05368bf@192.168.0.245">
-      <nameID aor="sip:1002@dwang.netsapiens.com">
-        <uid>1002@dwang.netsapiens.com</uid>
+      <nameID aor="sip:1002@pbx.example.com">
+        <uid>1002@pbx.example.com</uid>
         <name>Boba Fett</name>
       </nameID>
       <number>8587641002</number>
     </callingParty>
     <calledParty participant_id="20260729201738000654-0018491486ec5db64acd5aca455acfe8">
-      <nameID aor="sip:1006@dwang.netsapiens.com">
-        <uid>1006@dwang.netsapiens.com</uid>
+      <nameID aor="sip:1006@pbx.example.com">
+        <uid>1006@pbx.example.com</uid>
         <name>Obi Wan Kenobi</name>
       </nameID>
       <number>8587641006</number>
     </calledParty>
     <byAction>ForwardSRing</byAction>
-    <byUserID>1006@dwang.netsapiens.com</byUserID>
+    <byUserID>1006@pbx.example.com</byUserID>
   </netsapiensExtension>
 </recording>"""
 
@@ -171,12 +172,12 @@ POST_TRANSFER = """<recording xmlns="urn:ietf:params:xml:ns:recording:1">
     <sipSessionID>58cc3154ca0bdd2b0efbf9a04139526e;remote=20260729201738000654-0018491486ec5db64acd5aca455acfe8</sipSessionID>
   </session>
   <participant participant_id="58cc3154ca0bdd2b0efbf9a04139526e">
-    <nameID aor="sip:1001@dwang.netsapiens.com">
+    <nameID aor="sip:1001@pbx.example.com">
       <name>Din Djarin</name>
     </nameID>
   </participant>
   <participant participant_id="20260729201738000654-0018491486ec5db64acd5aca455acfe8">
-    <nameID aor="sip:1006@dwang.netsapiens.com">
+    <nameID aor="sip:1006@pbx.example.com">
       <name>Obi Wan Kenobi</name>
     </nameID>
   </participant>
@@ -199,29 +200,29 @@ POST_TRANSFER = """<recording xmlns="urn:ietf:params:xml:ns:recording:1">
   <netsapiensExtension xmlns="http://schema.netsapiens.com/netsapiensSipRec" version="1.1">
     <groupSeq>1</groupSeq>
     <serviceProviderID>tenant_1_23584</serviceProviderID>
-    <user userID="1001@dwang.netsapiens.com">
+    <user userID="1001@pbx.example.com">
       <resellerID>NetSapiens</resellerID>
       <site>Mandalore</site>
       <department>Marketing</department>
       <callType>origCall</callType>
     </user>
     <callingParty participant_id="58cc3154ca0bdd2b0efbf9a04139526e">
-      <nameID aor="sip:1001@dwang.netsapiens.com">
-        <uid>1001@dwang.netsapiens.com</uid>
+      <nameID aor="sip:1001@pbx.example.com">
+        <uid>1001@pbx.example.com</uid>
         <name>Din Djarin</name>
       </nameID>
       <number>8587641001</number>
     </callingParty>
     <calledParty participant_id="20260729201738000654-0018491486ec5db64acd5aca455acfe8">
-      <nameID aor="sip:1006@dwang.netsapiens.com">
-        <uid>1006@dwang.netsapiens.com</uid>
+      <nameID aor="sip:1006@pbx.example.com">
+        <uid>1006@pbx.example.com</uid>
         <name>Obi Wan Kenobi</name>
       </nameID>
       <number>8587641006</number>
     </calledParty>
     <byAction>XferSup</byAction>
-    <byAor>sip:1002@dwang.netsapiens.com</byAor>
-    <byUserID>1002@dwang.netsapiens.com</byUserID>
+    <byAor>sip:1002@pbx.example.com</byAor>
+    <byUserID>1002@pbx.example.com</byUserID>
     <xferredSessionID>5ed05251-7abca882-e05368bf@192.168.0.245</xferredSessionID>
     <xferredGroupID>5ed05251-7abca882-e05368bf@192.168.0.245</xferredGroupID>
   </netsapiensExtension>
