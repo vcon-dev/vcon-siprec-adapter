@@ -343,7 +343,12 @@ class SIPRECServer:
                 # offer's view and rekey the live recorder in place.
                 known["profile"] = stream["profile"]
                 known["crypto"] = stream["crypto"]
-                self._setup_srtp(known, session.recorders[known["stream_id"]])
+                rec = session.recorders[known["stream_id"]]
+                self._setup_srtp(known, rec)
+                # A codec change arrives the same way; decode by the new map.
+                for k in ("payload_types", "rtpmap", "codecs", "codec"):
+                    known[k] = stream[k]
+                rec.payload_codecs = dict(stream["codecs"])
                 answer_media.append((known, known["local_rtp_port"]))
             else:
                 answer_media.append(await self._bind_stream(session, stream))
@@ -417,7 +422,8 @@ class SIPRECServer:
         rec = RTPRecorder(stream_id, wav_path,
                           sample_rate=self.config.rtp.sample_rate,
                           port_range=(self.config.rtp.port_range_start,
-                                      self.config.rtp.port_range_end))
+                                      self.config.rtp.port_range_end),
+                          payload_codecs=stream.get("codecs"))
         self._setup_srtp(stream, rec)
         await rec.start()
         session.recorders[stream_id] = rec
@@ -526,10 +532,14 @@ class SIPRECServer:
         ]
         for stream, port in media:
             # Answer with the first payload type we can record (G.711), else
-            # echo the offer's first PT so the m-line stays valid.
-            pt = next((p for p in stream["payload_types"] if p in (0, 8)),
+            # echo the offer's first PT so the m-line stays valid. Matched by
+            # the offer's encoding name, not the static number: an offer of
+            # `8` with `a=rtpmap:8 PCMU/8000` is answered `8 PCMU`, never PCMA.
+            codecs = stream.get("codecs") or {}
+            pt = next((p for p in stream["payload_types"]
+                       if codecs.get(p) in ("PCMU", "PCMA")),
                       stream["payload_types"][0] if stream["payload_types"] else 0)
-            name = {0: "PCMU", 8: "PCMA"}.get(pt, "PCMU")
+            name = codecs.get(pt) or {0: "PCMU", 8: "PCMA"}.get(pt, "PCMU")
             lines.append(f"m=audio {port} {stream.get('profile', 'RTP/AVP')} {pt}")
             lines.append(f"a=rtpmap:{pt} {name}/8000")
             if stream.get("srtp_answer"):

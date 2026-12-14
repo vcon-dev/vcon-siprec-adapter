@@ -26,6 +26,25 @@ _PARTY_UUID_NS = _uuid.UUID("a7c9e5d2-1b3f-4e6a-8c0d-9f2e4b6a8c1d")
 _STATIC_PT = {0: "PCMU", 8: "PCMA", 9: "G722"}
 
 
+def payload_codecs(stream: Dict[str, Any]) -> Dict[int, str]:
+    """{payload type: upper-case encoding name} for one parsed m-line.
+
+    The offer's `a=rtpmap` wins over the RFC 3551 static table. An SRC can
+    pair a static number with a different encoding name (one published
+    SIPREC offer maps payload type 8, statically PCMA, to `PCMU/8000`), and
+    decoding by number alone would then play mu-law audio through the
+    A-law decoder. Static types with no rtpmap fall back to the table.
+    """
+    out: Dict[int, str] = {}
+    for pt in stream.get("payload_types", []):
+        mapped = (stream.get("rtpmap") or {}).get(pt)
+        if mapped:
+            out[pt] = str(mapped["name"]).upper()
+        elif pt in _STATIC_PT:
+            out[pt] = _STATIC_PT[pt]
+    return out
+
+
 def split_multipart(body: bytes, content_type: str) -> Dict[str, bytes]:
     """Split a multipart/mixed body into {subtype: part_body}.
 
@@ -251,6 +270,7 @@ class SIPRECParser:
 
         for s in streams:
             s["codec"] = self._primary_codec(s)
+            s["codecs"] = payload_codecs(s)
         return streams
 
     def _parse_crypto(self, val: str) -> Optional[Dict[str, Any]]:

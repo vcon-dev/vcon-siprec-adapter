@@ -16,6 +16,7 @@ Add GCM when an SRC offers AEAD_AES_128_GCM; add MKI if one ever shows up.
 
 import base64
 import hmac
+import re
 import struct
 from hashlib import sha1
 from typing import Dict, Optional, Tuple
@@ -72,6 +73,7 @@ class SRTPContext:
         self.auth_failures = 0
 
     def _index(self, ssrc: int, seq: int) -> int:
+        """RFC 3711 3.3.1 packet index guess. Pure: commits nothing."""
         roc, last = self._roc.get(ssrc, (0, None))
         if last is None:
             v = roc
@@ -79,10 +81,19 @@ class SRTPContext:
             v = roc - 1 if seq - last > 0x8000 else roc
         else:
             v = roc + 1 if last - seq > 0x8000 else roc
-        v = max(v, 0)
+        return (max(v, 0) << 16) | seq
+
+    def _commit(self, ssrc: int, index: int) -> None:
+        """Advance the stored ROC/seq once a packet has authenticated.
+
+        RFC 3711 3.3.1 updates the rollover counter only after the packet
+        passes authentication, so a forged or corrupt packet cannot push the
+        ROC forward and make every later genuine packet fail.
+        """
+        roc, last = self._roc.get(ssrc, (0, None))
+        v, seq = index >> 16, index & 0xFFFF
         if last is None or (v, seq) > (roc, last):
             self._roc[ssrc] = (v, seq)
-        return (v << 16) | seq
 
     def unprotect(self, packet: bytes) -> bytes:
         """Authenticate and decrypt one SRTP packet; return plain RTP."""
@@ -102,6 +113,7 @@ class SRTPContext:
         if not hmac.compare_digest(mac[:self.tag_len], tag):
             self.auth_failures += 1
             raise SRTPError("authentication failed")
+        self._commit(ssrc, index)
 
         header_len = 12 + (b0 & 0x0F) * 4
         if (b0 >> 4) & 1:
@@ -118,6 +130,19 @@ class SRTPContext:
         ct = auth_portion[header_len:]
         ks = _aes_cm_keystream(self._enc_key, iv, len(ct))
         return auth_portion[:header_len] + bytes(a ^ b for a, b in zip(ct, ks))
+
+
+_INLINE_KEY = re.compile(r"(inline:)[^\s|]+", re.IGNORECASE)
+
+
+def redact_sdes_keys(sdp: str) -> str:
+    """Replace every SDES `inline:` key in SDP text with `[redacted]`.
+
+    The master key and salt decrypt the stream; they must never be written
+    into a vCon, a log or any other stored artifact. Lifetime and MKI
+    parameters after the key are kept, since they are not secret.
+    """
+    return _INLINE_KEY.sub(r"\1[redacted]", sdp or "")
 
 
 def choose_crypto(offers) -> Optional[Dict]:

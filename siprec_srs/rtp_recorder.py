@@ -27,9 +27,11 @@ except ImportError:  # pragma: no cover - depends on Python version
 
 logger = logging.getLogger(__name__)
 
-# Static RTP payload types we can decode to PCM (RFC 3551).
+# Static RTP payload types we can decode to PCM (RFC 3551). Used only when
+# the offer carries no rtpmap for the type.
 PT_PCMU = 0
 PT_PCMA = 8
+_STATIC_CODECS = {PT_PCMU: "PCMU", PT_PCMA: "PCMA"}
 
 # Sequence numbers remembered per SSRC for duplicate detection. Two seconds of
 # 20ms audio: long enough that a duplicate is not missed, short enough that a
@@ -61,8 +63,13 @@ class RTPRecorder:
                  bind_host: str = "0.0.0.0", local_port: int = 0,
                  sample_rate: int = 8000,
                  port_range: Optional[Tuple[int, int]] = None,
-                 srtp: Optional[SRTPContext] = None):
+                 srtp: Optional[SRTPContext] = None,
+                 payload_codecs: Optional[Dict[int, str]] = None):
         self.stream_id = stream_id
+        # {payload type: encoding name} from the offer's rtpmap. Decoding
+        # goes by this name, falling back to the RFC 3551 static table only
+        # for types the offer did not map. Re-assignable on a re-offer.
+        self.payload_codecs: Dict[int, str] = dict(payload_codecs or {})
         # When set, every packet is SRTP-unprotected before depacketizing.
         # Re-assignable mid-stream so a re-offer can rekey.
         self.srtp = srtp
@@ -77,6 +84,9 @@ class RTPRecorder:
         self.packet_count = 0
         self.bytes_received = 0
         self._decoded_payload_type: Optional[int] = None
+        # Packets skipped per payload type we do not decode (telephone-event,
+        # comfort noise, Opus). Counted so stats() shows they arrived.
+        self.skipped_counts: Dict[int, int] = {}
         # Per-SSRC packet counts. More than one entry means two sources sent to
         # this port, which the WAV cannot represent: they interleave and the
         # audio sounds chopped. See _note_ssrc.
@@ -180,21 +190,27 @@ class RTPRecorder:
         self.packet_count += 1
         self.bytes_received += len(payload)
 
+    def codec_for(self, payload_type: int) -> Optional[str]:
+        """Encoding name for a payload type: offer rtpmap first, then static."""
+        return self.payload_codecs.get(payload_type) or _STATIC_CODECS.get(payload_type)
+
     def _decode(self, payload_type: int, payload: bytes) -> Optional[bytes]:
         """Decode a payload to 16-bit linear PCM, or None to skip."""
-        if payload_type == PT_PCMU:
+        codec = self.codec_for(payload_type)
+        if codec == "PCMU":
             self._note_codec(payload_type, "PCMU")
             return audioop.ulaw2lin(payload, 2)
-        if payload_type == PT_PCMA:
+        if codec == "PCMA":
             self._note_codec(payload_type, "PCMA")
             return audioop.alaw2lin(payload, 2)
-        # Unknown / dynamic payload type (e.g. comfort noise, Opus). We only
-        # decode G.711 for bring-up; skip the rest but keep counting so the
-        # operator sees packets arrived.
-        if payload_type != self._decoded_payload_type:
-            logger.warning("stream %s: unhandled RTP payload type %d (skipping)",
-                           self.stream_id, payload_type)
-            self._decoded_payload_type = payload_type
+        # Anything else (telephone-event, comfort noise, Opus): only G.711 is
+        # decoded. Skip it, count it, and warn once per payload type so
+        # interleaved DTMF does not log on every switch.
+        if payload_type not in self.skipped_counts:
+            logger.warning("stream %s: unhandled RTP payload type %d (%s), skipping",
+                           self.stream_id, payload_type, codec or "unmapped")
+            self.skipped_counts[payload_type] = 0
+        self.skipped_counts[payload_type] += 1
         return None
 
     def _note_ssrc(self, ssrc: int):
@@ -276,6 +292,8 @@ class RTPRecorder:
             "duplicate_counts": {f"0x{s:08x}": n
                                  for s, n in self.duplicate_counts.items()},
             "duplicates_dropped": self.duplicate_count,
+            "skipped_payload_types": {str(pt): n
+                                      for pt, n in self.skipped_counts.items()},
             "srtp": self.srtp.suite if self.srtp else None,
             "srtp_auth_failures": self.srtp.auth_failures if self.srtp else 0,
         }

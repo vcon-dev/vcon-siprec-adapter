@@ -119,3 +119,24 @@ def test_choose_crypto_prefers_first_supported():
               {"tag": 3, "suite": "AES_CM_128_HMAC_SHA1_80", "key": "z"}]
     assert choose_crypto(offers)["tag"] == 2
     assert choose_crypto(offers[:1]) is None
+
+
+def test_unauthenticated_packet_does_not_move_roc():
+    """RFC 3711 3.3.1: only an authenticated packet updates the ROC.
+
+    A corrupt packet whose sequence number sits half a cycle ahead would
+    otherwise be committed as the new high-water mark, and every genuine
+    packet after it would be guessed into the next ROC and fail auth.
+    """
+    suite = "AES_CM_128_HMAC_SHA1_80"
+    sender, receiver = SRTPContext(suite, INLINE), SRTPContext(suite, INLINE)
+    payload = b"\x55" * 160
+    for seq in range(100):
+        receiver.unprotect(_protect(sender, _hdr(seq), payload, 0))
+    forged = _hdr(0x9000) + payload + b"\x00" * 10
+    with pytest.raises(SRTPError):
+        receiver.unprotect(forged)
+    for seq in range(100, 110):
+        out = receiver.unprotect(_protect(sender, _hdr(seq), payload, 0))
+        assert out[12:] == payload
+    assert receiver.auth_failures == 1
