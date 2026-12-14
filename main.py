@@ -22,6 +22,7 @@ from siprec_srs.storage_handler import StorageHandler
 from siprec_srs.webhook_delivery import WebhookDelivery
 from siprec_srs.health_server import HealthServer
 from siprec_srs.signing import Signer, SigningError
+from siprec_srs.pipeline import SessionPipeline
 
 
 class SIPRECSRSApp:
@@ -65,6 +66,9 @@ class SIPRECSRSApp:
             if config.health.enabled
             else None
         )
+        self.pipeline = SessionPipeline(
+            config, self.vcon_converter, self.storage_handler,
+            self.webhook_delivery, signer=self.signer)
         self.running = False
         
         # Set up logging
@@ -168,89 +172,17 @@ class SIPRECSRSApp:
             logging.error(f"Error stopping server: {e}")
     
     async def _on_session_complete(self, session):
-        """Convert a finished SIPREC session (post-BYE) to a vCon and emit it."""
+        """Hand a finished SIPREC session (post-BYE) to the pipeline.
+
+        The pipeline resolves the tenant and lawful basis, builds the vCon,
+        and either signs, stores and delivers it or, when no basis applies,
+        quarantines it. See siprec_srs/pipeline.py.
+        """
         try:
-            logging.info(f"Processing completed SIPREC session: {session.session_id}")
-
-            # Convert session to vCon. The session object exposes
-            # get_audio_files(), so it doubles as the converter's rtp handler.
-            session_data = {
-                'session_id': session.session_id,
-                'call_id': session.call_id,
-                'recording_session_id': session.recording_session_id,
-                'participants': session.participants,
-                'vendor_extension': getattr(session, 'vendor_extension', {}),
-                'stream_labels': getattr(session, 'stream_labels', {}),
-                'rs_keys': getattr(session, 'rs_keys', {}),
-                'start_time': session.start_time,
-                'end_time': session.end_time,
-                'media_streams': session.media_streams,
-                'remote_uri': session.remote_uri,
-                'local_uri': session.local_uri,
-                'raw_offer_sdp': getattr(session, 'raw_offer_sdp', ''),
-                'raw_answer_sdp': getattr(session, 'raw_answer_sdp', ''),
-                'raw_rs_metadata': getattr(session, 'raw_rs_metadata', ''),
-            }
-            
-            # Convert to vCon (session exposes get_audio_files()).
-            vcon = self.vcon_converter.convert_session_to_vcon(
-                session_data, session
-            )
-            
-            if not vcon:
-                logging.error(f"Failed to convert session {session.session_id} to vCon")
-                return
-
-            # Sign before storage and webhook delivery so all downstream
-            # consumers see the JWS-wrapped form. Signing mutates in place.
-            if self.signer is not None:
-                try:
-                    self.signer.sign(vcon)
-                except SigningError as e:
-                    logging.error(f"Signing failed for session {session.session_id}: {e}")
-                    return
-
-            # Save to local storage
-            file_path = self.storage_handler.save_vcon(
-                vcon, session.session_id, session.call_id
-            )
-            
-            if file_path:
-                logging.info(f"Saved vCon to: {file_path}")
-            else:
-                logging.error(f"Failed to save vCon for session {session.session_id}")
-                return
-            
-            # Deliver via webhook
-            if self.config.webhooks.enabled:
-                delivery_result = await self.webhook_delivery.deliver_vcon(
-                    vcon, session.session_id, session.call_id
-                )
-                
-                logging.info(f"Webhook delivery result: {delivery_result}")
-            
-            # Clean up temporary files
-            if self.config.storage.cleanup_temp_files:
-                await self._cleanup_temp_files(session)
-            
+            await self.pipeline.handle(session)
         except Exception as e:
-            logging.error(f"Error processing session {session.session_id}: {e}")
-    
-    async def _cleanup_temp_files(self, rtp_handler):
-        """Clean up temporary files created during recording."""
-        try:
-            # Get audio files from RTP handler
-            audio_files = rtp_handler.get_audio_files()
-            
-            for stream_id, file_path in audio_files.items():
-                try:
-                    Path(file_path).unlink(missing_ok=True)
-                    logging.debug(f"Cleaned up temp file: {file_path}")
-                except Exception as e:
-                    logging.warning(f"Could not clean up {file_path}: {e}")
-                    
-        except Exception as e:
-            logging.warning(f"Error cleaning up temp files: {e}")
+            logging.error(f"Error processing session {session.session_id}: {e}",
+                          exc_info=True)
 
 
 async def main():

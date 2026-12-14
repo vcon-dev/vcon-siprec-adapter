@@ -26,6 +26,7 @@ from .config import Config
 from .siprec_parser import SIPRECParser, split_multipart
 from .rtp_recorder import RTPRecorder
 from .srtp import SRTPContext, SUITES, choose_crypto
+from .source_metadata import keep_headers
 from .sip_auth import (
     DigestAuthenticator,
     SourceAllowlist,
@@ -113,6 +114,9 @@ class SIPRECSession:
         # in-dialog requests are accepted only from here.
         self.source_ip: Optional[str] = None
         self.transport = "udp"
+        # Headers of the dialog-creating INVITE (first value, lower-case
+        # names, credentials removed), for header-sourced identifiers.
+        self.invite_headers: Dict[str, str] = {}
         # Raw wire input/output, retained for the interop-debug attachment:
         # what the SRC offered, what we answered, and the raw rs-metadata.
         self.raw_offer_sdp = ""
@@ -418,6 +422,7 @@ class SIPRECServer:
         session = SIPRECSession(call_id)
         session.source_ip = peer_ip
         session.transport = transport
+        session.invite_headers = keep_headers(msg.headers)
         session.raw_offer_sdp = sdp or ""
         session.raw_rs_metadata = rs_text or ""
         session.remote_uri = _uri(msg.get("From"))

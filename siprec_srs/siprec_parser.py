@@ -24,6 +24,8 @@ _PARTY_UUID_NS = _uuid.UUID("a7c9e5d2-1b3f-4e6a-8c0d-9f2e4b6a8c1d")
 
 _DIRECTIONS = ("sendonly", "recvonly", "sendrecv", "inactive")
 
+RECORDING_NS = "urn:ietf:params:xml:ns:recording:1"  # RFC 7865
+
 # RTP static payload type -> codec name (RFC 3551), for labelling.
 _STATIC_PT = {0: "PCMU", 8: "PCMA", 9: "G722"}
 
@@ -502,11 +504,15 @@ class SIPRECParser:
 
         for child in root:
             tag = _localname(child.tag)
-            if not tag.lower().endswith("extension"):
+            ns = child.tag.split("}", 1)[0].lstrip("{") if "}" in child.tag else ""
+            # A vendor block is a direct child of <recording> that is either
+            # named *Extension (NetSapiens) or sits outside the RFC 7865
+            # namespace (e.g. a prefixed <xx:extensiondata> block).
+            if not (tag.lower().endswith("extension")
+                    or (ns and ns != RECORDING_NS)):
                 continue
             ext = self._element_to_dict(child)
             ext["_element"] = tag
-            ns = child.tag.split("}", 1)[0].lstrip("{") if "}" in child.tag else ""
             if ns:
                 ext["_namespace"] = ns
             return ext

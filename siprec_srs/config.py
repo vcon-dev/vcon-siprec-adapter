@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import logging
 
+from .vcon_extensions import VALID_LAWFUL_BASES
+
 logger = logging.getLogger(__name__)
 
 
@@ -161,6 +163,10 @@ class MediaConfig:
     s3: S3MediaConfig = field(default_factory=S3MediaConfig)
 
 
+# Lawful-basis extension values, one list for config and emitter.
+LAWFUL_BASES = VALID_LAWFUL_BASES
+
+
 @dataclass
 class LawfulBasisConfig:
     """Default lawful_basis attachment for emitted vCons.
@@ -183,6 +189,68 @@ class LawfulBasisConfig:
         "SIPREC recording captured by network infrastructure; "
         "Data Controller manages data-subject consent separately."
     )
+
+
+@dataclass
+class MetadataConfig:
+    """Identifiers lifted out of a SIPREC source's metadata and headers.
+
+    `identifiers` maps a name of our choosing to where its value comes from:
+
+      * `ext:<name>` - the first element called <name> anywhere in the
+        vendor extension block of the rs-metadata; `ext:a.b` walks a path.
+      * `header:<Name>` - a header of the dialog-creating INVITE.
+
+    The values land in a `siprec_identifiers` attachment on the vCon, and
+    any of them can key the tenant map or the segment join.
+    """
+    identifiers: Dict[str, str] = field(default_factory=dict)
+    # Identifier holding the calling party's number (the AOR user part). The
+    # participant whose AOR matches it becomes the Session originator.
+    calling_party: Optional[str] = None
+    # Normalise sip:/tel: user parts that are NANP numbers to E.164.
+    tel_e164: bool = False
+    # Free-form label for the source, written into siprec_identifiers.
+    source_name: Optional[str] = None
+
+
+@dataclass
+class TenantEntry:
+    """One tenant in the tenant map.
+
+    `lawful_basis` is this tenant's basis for recording. It is never
+    inherited from the global `lawful_basis` section: a tenant without one
+    is quarantined. `webhook_endpoints`, if set, replace the global ones for
+    this tenant's vCons; storage goes under `<storage.local_path>/<tenant_id>`.
+    """
+    tenant_id: str
+    lawful_basis: Optional[LawfulBasisConfig] = None
+    webhook_endpoints: Optional[List[WebhookEndpoint]] = None
+    active: bool = True
+
+
+@dataclass
+class TenancyConfig:
+    """Resolve the tenant of each call from one identifier (off by default).
+
+    When enabled, a call whose `key` identifier is missing or not in `map`
+    (or maps to an inactive tenant) is recorded to quarantine and never
+    delivered under a default tenant.
+    """
+    enabled: bool = False
+    key: Optional[str] = None
+    map: Dict[str, TenantEntry] = field(default_factory=dict)
+
+
+@dataclass
+class QuarantineConfig:
+    """Where vCons that must not be delivered are kept.
+
+    A vCon goes here, never to storage or webhooks, when its tenant is
+    unknown or inactive, or when no lawful basis applies to it. Audio is
+    always inline in a quarantined vCon and never published externally.
+    """
+    path: str = "./quarantine"
 
 
 @dataclass
@@ -229,6 +297,9 @@ class Config:
     media: MediaConfig = field(default_factory=MediaConfig)
     lawful_basis: LawfulBasisConfig = field(default_factory=LawfulBasisConfig)
     signing: SigningConfig = field(default_factory=SigningConfig)
+    metadata: MetadataConfig = field(default_factory=MetadataConfig)
+    tenants: TenancyConfig = field(default_factory=TenancyConfig)
+    quarantine: QuarantineConfig = field(default_factory=QuarantineConfig)
     health: HealthConfig = field(default_factory=HealthConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
 
@@ -391,16 +462,8 @@ class ConfigManager:
         if 'webhooks' in config_data:
             webhook_data = config_data['webhooks']
             endpoints = []
-            for endpoint_data in webhook_data.get('endpoints', []):
-                endpoint = WebhookEndpoint(
-                    url=endpoint_data['url'],
-                    headers=endpoint_data.get('headers', {}),
-                    retry_attempts=endpoint_data.get('retry_attempts', 3),
-                    timeout=endpoint_data.get('timeout', 30),
-                    backoff_factor=endpoint_data.get('backoff_factor', 2.0),
-                    hmac_secret=endpoint_data.get('hmac_secret'),
-                )
-                endpoints.append(endpoint)
+            for endpoint_data in webhook_data.get('endpoints') or []:
+                endpoints.append(self._parse_endpoint(endpoint_data))
 
             config.webhooks = WebhookConfig(
                 enabled=webhook_data.get('enabled', True),
@@ -455,14 +518,39 @@ class ConfigManager:
 
         # Parse lawful_basis configuration
         if 'lawful_basis' in config_data:
-            lb_data = config_data['lawful_basis']
-            config.lawful_basis = LawfulBasisConfig(
-                enabled=lb_data.get('enabled', config.lawful_basis.enabled),
-                lawful_basis=lb_data.get('lawful_basis', config.lawful_basis.lawful_basis),
-                purposes=lb_data.get('purposes', config.lawful_basis.purposes),
-                expiration=lb_data.get('expiration', config.lawful_basis.expiration),
-                justification=lb_data.get('justification', config.lawful_basis.justification),
+            config.lawful_basis = self._parse_lawful_basis(
+                config_data['lawful_basis'], config.lawful_basis)
+
+        # Source metadata identifiers, tenant map, quarantine.
+        md = config_data.get('metadata') or {}
+        config.metadata = MetadataConfig(
+            identifiers={str(k): str(v) for k, v in (md.get('identifiers') or {}).items()},
+            calling_party=md.get('calling_party'),
+            tel_e164=bool(md.get('tel_e164', False)),
+            source_name=md.get('source_name'),
+        )
+        td = config_data.get('tenants') or {}
+        tenant_map: Dict[str, TenantEntry] = {}
+        for key, entry in (td.get('map') or {}).items():
+            entry = entry or {}
+            lb = entry.get('lawful_basis')
+            endpoints = entry.get('webhook_endpoints')
+            tenant_map[str(key)] = TenantEntry(
+                tenant_id=str(entry.get('tenant_id') or ''),
+                lawful_basis=self._parse_lawful_basis(lb, LawfulBasisConfig())
+                if lb else None,
+                webhook_endpoints=[self._parse_endpoint(e) for e in endpoints]
+                if endpoints is not None else None,
+                active=bool(entry.get('active', True)),
             )
+        config.tenants = TenancyConfig(
+            enabled=bool(td.get('enabled', False)),
+            key=td.get('key'),
+            map=tenant_map,
+        )
+        qd = config_data.get('quarantine') or {}
+        config.quarantine = QuarantineConfig(
+            path=qd.get('path', QuarantineConfig.path))
 
         # Parse signing configuration
         if 'signing' in config_data:
@@ -495,6 +583,28 @@ class ConfigManager:
         
         return config
     
+    @staticmethod
+    def _parse_endpoint(endpoint_data: Dict[str, Any]) -> WebhookEndpoint:
+        return WebhookEndpoint(
+            url=endpoint_data['url'],
+            headers=endpoint_data.get('headers', {}),
+            retry_attempts=endpoint_data.get('retry_attempts', 3),
+            timeout=endpoint_data.get('timeout', 30),
+            backoff_factor=endpoint_data.get('backoff_factor', 2.0),
+            hmac_secret=endpoint_data.get('hmac_secret'),
+        )
+
+    @staticmethod
+    def _parse_lawful_basis(lb_data: Dict[str, Any],
+                            base: LawfulBasisConfig) -> LawfulBasisConfig:
+        return LawfulBasisConfig(
+            enabled=lb_data.get('enabled', base.enabled),
+            lawful_basis=lb_data.get('lawful_basis', base.lawful_basis),
+            purposes=lb_data.get('purposes', base.purposes),
+            expiration=lb_data.get('expiration', base.expiration),
+            justification=lb_data.get('justification', base.justification),
+        )
+
     def validate_config(self, config: Config) -> bool:
         """Validate configuration settings."""
         errors = []
@@ -540,6 +650,34 @@ class ConfigManager:
                     errors.append(f"Unsupported access.digest algorithm: {alg}")
             if digest.nonce_ttl <= 0:
                 errors.append("access.digest.nonce_ttl must be positive")
+
+        # Metadata identifiers, tenant map.
+        for name, source in config.metadata.identifiers.items():
+            if not (source.startswith('ext:') or source.startswith('header:')) \
+                    or not source.split(':', 1)[1]:
+                errors.append(f"metadata.identifiers.{name}: source must be "
+                              f"'ext:<element>' or 'header:<Name>', got {source!r}")
+        if config.metadata.calling_party and \
+                config.metadata.calling_party not in config.metadata.identifiers:
+            errors.append("metadata.calling_party names an identifier that is not "
+                          "in metadata.identifiers")
+        if config.tenants.enabled:
+            if not config.tenants.key:
+                errors.append("tenants.enabled needs tenants.key")
+            elif config.tenants.key not in config.metadata.identifiers:
+                errors.append(f"tenants.key {config.tenants.key!r} is not in "
+                              "metadata.identifiers")
+            for key, entry in config.tenants.map.items():
+                if not entry.tenant_id:
+                    errors.append(f"tenants.map.{key}: tenant_id is required")
+                if entry.lawful_basis and entry.lawful_basis.lawful_basis and \
+                        entry.lawful_basis.lawful_basis not in LAWFUL_BASES:
+                    errors.append(f"tenants.map.{key}: unknown lawful_basis "
+                                  f"{entry.lawful_basis.lawful_basis!r}")
+        if config.lawful_basis.lawful_basis and \
+                config.lawful_basis.lawful_basis not in LAWFUL_BASES:
+            errors.append(f"Unknown lawful_basis.lawful_basis "
+                          f"{config.lawful_basis.lawful_basis!r}")
 
         # Validate storage configuration
         if config.storage.create_directories:

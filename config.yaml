@@ -124,11 +124,45 @@ rtp:
   # "off" rejects any SRTP line. Suites: AES_CM_128 and AES_256_CM, HMAC_SHA1_80 / _32.
   srtp: "allow"
 
+# Identifiers a SIPREC source carries outside RFC 7865: `ext:<element>` reads
+# the vendor extension block in the rs-metadata (`ext:a.b` walks a path),
+# `header:<Name>` reads the INVITE. Values go into a `siprec_identifiers`
+# attachment and can key the tenant map. Empty: nothing is lifted.
+# See config/ucaas-siprec-source.example.yaml for a filled-in source.
+metadata:
+  identifiers: {}
+  # Identifier holding the caller's number; the participant whose AOR user
+  # part matches it becomes the Session originator.
+  calling_party: null
+  # Normalise NANP numbers in party `tel` to E.164.
+  tel_e164: false
+  source_name: null
+
+# Tenant from the call's own metadata (off by default). With it on, each
+# tenant's lawful basis comes from its map entry only, and a call whose
+# tenant is unknown, inactive, or has no basis is quarantined.
+tenants:
+  enabled: false
+  key: null          # an identifier name from metadata.identifiers
+  map: {}
+  # map:
+  #   "<key value>":
+  #     tenant_id: "tenant-a"
+  #     active: true
+  #     lawful_basis: {lawful_basis: "contract", purposes: ["recording"]}
+  #     webhook_endpoints: [{url: "https://tenant-a.example/vcons"}]
+
+# vCons that must not be delivered: no lawful basis applies, or the tenant is
+# unknown or inactive. Written here with a .reason.json sidecar, audio inline,
+# never stored with delivered vCons or sent to a webhook.
+quarantine:
+  path: "./quarantine"
+
 lawful_basis:
   enabled: true
-  # No default (CON-1091): if this is unset while enabled, the adapter logs
-  # one warning and omits the attachment rather than guessing a basis. Set
-  # explicitly, here or via SIPREC_LAWFUL_BASIS.
+  # No default (CON-1091). The SRS never emits a vCon without a lawful_basis
+  # attachment: with this unset (and tenants off), every vCon is quarantined
+  # instead of delivered. Set explicitly, here or via SIPREC_LAWFUL_BASIS.
   # One of: consent | contract | legal_obligation | vital_interests |
   # public_task | legitimate_interests
   lawful_basis: "legitimate_interests"
