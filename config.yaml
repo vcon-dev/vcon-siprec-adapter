@@ -5,9 +5,41 @@ server:
   sip_port_tls: 5061
   tls_cert: "/etc/ssl/certs/siprec-srs.pem"
   tls_key: "/etc/ssl/private/siprec-srs.key"
+  # Mutual TLS (off by default). When true, the TLS listener requires a
+  # client certificate chaining to tls_client_ca. tls_client_names, if
+  # non-empty, also pins the certificate's CN or a DNS SAN.
+  tls_verify_client: false
+  tls_client_ca: null
+  tls_client_names: []
+  # SIP listeners to open: any of udp, tcp, tls. An SRS that receives SDES
+  # keys should run [tls] only, since the media keys travel in the SDP.
+  transports: ["udp", "tcp", "tls"]
   user_agent: "SIPREC-SRS/1.0"
+  # New INVITEs beyond this many live sessions get 503 + Retry-After, which
+  # an SRC with SRV failover treats as "try the next target".
   max_sessions: 100
   session_timeout: 3600  # 1 hour
+
+# Who may send SIP to the SRS. Every control here is off by default.
+access:
+  # IPs or CIDRs. Empty: accept from anywhere. Otherwise any request from
+  # another source gets 403 Forbidden. Behind Docker's userland proxy the
+  # peer address is the bridge gateway, not the SRC, so use host networking
+  # (or enforce the allowlist at the firewall) when this is set.
+  allowed_sources: []
+  # SIP digest auth on dialog-creating INVITEs: 401 challenge, then the SRC
+  # retries with credentials. In-dialog requests (re-INVITE, BYE) are not
+  # challenged again. They must come from the INVITE's source address, or
+  # from any allowed_sources entry when the allowlist is set.
+  digest:
+    enabled: false
+    realm: "siprec-srs"
+    username: null
+    # Never commit a password here. Set SIPREC_DIGEST_PASSWORD instead.
+    password: null
+    nonce_ttl: 300
+    # Offered in order (RFC 8760). Most SRCs support MD5 only.
+    algorithms: ["MD5"]
 
 storage:
   local_path: "./vcons"

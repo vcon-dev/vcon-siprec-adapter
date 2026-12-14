@@ -7,6 +7,8 @@ syntax `0.5.0`).
 ## Features
 
 - **SIPREC Protocol Support** — RFC 7866; UDP, TCP, and TLS transports.
+- **Access control** (optional, off by default) — mutual TLS, SIP digest
+  auth on INVITE, a source IP allowlist, and 503 at `max_sessions`.
 - **Spec-compliant vCon emission** — vcon syntax `0.5.0`, one Session per recording session, `mediatype`,
   `base64url` body encoding, ISO-8601 UTC timestamps, attachment vs.
   analysis vs. dialog placed correctly.
@@ -201,6 +203,25 @@ Publishing fails closed. S3 retries transient network, throttling, and server
 errors using bounded exponential backoff. If any stream still fails, the
 adapter does not sign, store, or deliver a partial vCon, and it keeps temporary
 WAV files for operator recovery. It does not fall back to inline audio.
+
+### Transport and access control
+
+Each control is off by default and set in `config.yaml`. Status codes follow
+RFC 3261.
+
+| Setting | Effect |
+| --- | --- |
+| `server.transports` | SIP listeners to open, any of `udp`, `tcp`, `tls`. Run `[tls]` when the SRC sends SDES keys, since those keys travel in the SDP. |
+| `server.tls_verify_client`, `tls_client_ca` | Mutual TLS: the TLS listener requires a client certificate that chains to the CA. Without one the handshake fails. |
+| `server.tls_client_names` | Also require the client certificate's CN or a DNS SAN to be one of these. Use it when the client CA is a public one. |
+| `access.allowed_sources` | IPs and CIDRs. A request from any other source gets `403 Forbidden`. |
+| `access.digest` | Digest auth on dialog-creating INVITEs: `401 Unauthorized` with a `WWW-Authenticate` challenge (MD5 and/or SHA-256, `qop=auth`). Wrong credentials are challenged again; an expired nonce is challenged with `stale=TRUE`; a replayed nonce count is refused. In-dialog requests (re-INVITE, BYE) are not challenged; they must come from the INVITE's source address, or from any allowlisted source when `access.allowed_sources` is set. The password comes from `SIPREC_DIGEST_PASSWORD`. |
+| `server.max_sessions` | A new INVITE beyond this many live sessions gets `503 Service Unavailable` with `Retry-After`, so an SRC with SRV failover moves to its next target. |
+
+CRLF keepalives (RFC 5626) on TCP and TLS connections get a CRLF pong.
+
+`config/ucaas-siprec-source.example.yaml` is a complete profile for a UCaaS
+SIPREC source that dials out over TLS with digest auth and SDES SRTP.
 
 ## Generated vCon Format
 

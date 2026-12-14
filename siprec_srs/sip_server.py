@@ -26,6 +26,13 @@ from .config import Config
 from .siprec_parser import SIPRECParser, split_multipart
 from .rtp_recorder import RTPRecorder
 from .srtp import SRTPContext, SUITES, choose_crypto
+from .sip_auth import (
+    DigestAuthenticator,
+    SourceAllowlist,
+    build_server_ssl_context,
+    client_name_allowed,
+    peer_cert_names,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +109,10 @@ class SIPRECSession:
         self.start_time = _now()
         self.end_time: Optional[str] = None
         self.recorders: Dict[str, RTPRecorder] = {}
+        # Address the dialog-creating INVITE came from. With digest auth on,
+        # in-dialog requests are accepted only from here.
+        self.source_ip: Optional[str] = None
+        self.transport = "udp"
         # Raw wire input/output, retained for the interop-debug attachment:
         # what the SRC offered, what we answered, and the raw rs-metadata.
         self.raw_offer_sdp = ""
@@ -132,11 +143,26 @@ class SIPRECServer:
         self._on_complete: Optional[SessionCallback] = None
         self._servers: List[asyncio.AbstractServer] = []
         self._udp_transports: List[asyncio.BaseTransport] = []
+        self.tcp_server: Optional[asyncio.AbstractServer] = None
+        self.tls_server: Optional[asyncio.AbstractServer] = None
         # transaction dedup: {(call_id, cseq): response_bytes}
         self._responses: Dict[Tuple[str, str], bytes] = {}
         self._public_ip = os.getenv("SIPREC_PUBLIC_IP") or getattr(
             config.server, "public_ip", None
         )
+        access = getattr(config, "access", None)
+        self.allowlist = SourceAllowlist(access.allowed_sources if access else ())
+        digest = access.digest if access else None
+        self.digest: Optional[DigestAuthenticator] = None
+        if digest is not None and digest.enabled:
+            self.digest = DigestAuthenticator(
+                digest.realm, digest.username, digest.password,
+                nonce_ttl=digest.nonce_ttl, algorithms=digest.algorithms)
+        # Counters for /metrics and tests.
+        self.access_stats: Dict[str, int] = {
+            "forbidden_source": 0, "auth_challenged": 0, "auth_failed": 0,
+            "tls_client_rejected": 0, "overload_rejected": 0,
+        }
 
     def set_session_complete_callback(self, cb: SessionCallback):
         self._on_complete = cb
@@ -147,29 +173,47 @@ class SIPRECServer:
     async def start(self):
         srv = self.config.server
         loop = asyncio.get_running_loop()
+        transports = [t.lower() for t in getattr(srv, "transports",
+                                                  ("udp", "tcp", "tls"))]
+        opened = []
 
-        # UDP
-        udp_tr, _ = await loop.create_datagram_endpoint(
-            lambda: _UDPProtocol(self),
-            local_addr=(srv.listen_address, srv.sip_port_udp),
-        )
-        self._udp_transports.append(udp_tr)
+        if "udp" in transports:
+            udp_tr, _ = await loop.create_datagram_endpoint(
+                lambda: _UDPProtocol(self),
+                local_addr=(srv.listen_address, srv.sip_port_udp),
+            )
+            self._udp_transports.append(udp_tr)
+            opened.append(f"UDP:{udp_tr.get_extra_info('sockname')[1]}")
 
-        # TCP
-        self._servers.append(await asyncio.start_server(
-            self._tcp_client, srv.listen_address, srv.sip_port_tcp))
+        if "tcp" in transports:
+            tcp = await asyncio.start_server(
+                lambda r, w: self._tcp_client(r, w, "tcp"),
+                srv.listen_address, srv.sip_port_tcp)
+            self._servers.append(tcp)
+            self.tcp_server = tcp
+            opened.append(f"TCP:{tcp.sockets[0].getsockname()[1]}")
 
-        # TLS
-        if srv.tls_cert and srv.tls_key:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.load_cert_chain(srv.tls_cert, srv.tls_key)
-            self._servers.append(await asyncio.start_server(
-                self._tcp_client, srv.listen_address, srv.sip_port_tls, ssl=ctx))
+        if "tls" in transports and srv.tls_cert and srv.tls_key:
+            ctx = build_server_ssl_context(
+                srv.tls_cert, srv.tls_key,
+                verify_client=getattr(srv, "tls_verify_client", False),
+                client_ca=getattr(srv, "tls_client_ca", None))
+            tls = await asyncio.start_server(
+                lambda r, w: self._tcp_client(r, w, "tls"),
+                srv.listen_address, srv.sip_port_tls, ssl=ctx)
+            self._servers.append(tls)
+            self.tls_server = tls
+            mtls = " (mutual TLS)" if getattr(srv, "tls_verify_client", False) else ""
+            opened.append(f"TLS:{tls.sockets[0].getsockname()[1]}{mtls}")
+        elif "tls" in transports:
+            logger.warning("TLS listener not started: tls_cert/tls_key unset")
 
         logger.info("SIPREC server started successfully")
-        logger.info("Listening on UDP:%d, TCP:%d, TLS:%s",
-                    srv.sip_port_udp, srv.sip_port_tcp,
-                    srv.sip_port_tls if (srv.tls_cert and srv.tls_key) else "off")
+        logger.info("Listening on %s; source allowlist %s; digest auth %s",
+                    ", ".join(opened) or "nothing",
+                    f"{len(self.allowlist.networks)} entr(ies)"
+                    if self.allowlist.enabled else "off",
+                    "on" if self.digest else "off")
 
     async def stop(self):
         for tr in self._udp_transports:
@@ -183,31 +227,53 @@ class SIPRECServer:
     # ---- transports ----------------------------------------------------
 
     async def _tcp_client(self, reader: asyncio.StreamReader,
-                          writer: asyncio.StreamWriter):
+                          writer: asyncio.StreamWriter, transport: str = "tcp"):
         peer = writer.get_extra_info("peername")
+        peer_ip = peer[0] if peer else None
         local_ip = writer.get_extra_info("sockname")[0]
         try:
+            if transport == "tls" and self.config.server.tls_client_names:
+                cert = writer.get_extra_info("peercert")
+                if not client_name_allowed(cert, self.config.server.tls_client_names):
+                    self.access_stats["tls_client_rejected"] += 1
+                    logger.warning("TLS client %s rejected: certificate names %s not in "
+                                   "server.tls_client_names", peer_ip,
+                                   peer_cert_names(cert) or "none")
+                    return
             while not reader.at_eof():
                 msg = await self._read_stream_message(reader)
                 if msg is None:
                     break
+                if msg is _KEEPALIVE:
+                    # RFC 5626 4.4.1: answer a CRLFCRLF ping with a CRLF pong.
+                    writer.write(b"\r\n")
+                    await writer.drain()
+                    continue
 
                 def reply(data: bytes):
                     writer.write(data)
 
-                await self._dispatch(msg, local_ip, reply)
+                await self._dispatch(msg, local_ip, reply, peer_ip=peer_ip,
+                                     transport=transport)
                 await writer.drain()
-        except (asyncio.IncompleteReadError, ConnectionResetError):
+        except (asyncio.IncompleteReadError, ConnectionResetError, ssl.SSLError):
             pass
         finally:
             writer.close()
 
-    async def _read_stream_message(self, reader) -> Optional[SIPMessage]:
-        """Read one SIP message from a stream, framed by Content-Length."""
+    async def _read_stream_message(self, reader):
+        """Read one SIP message from a stream, framed by Content-Length.
+
+        Returns `_KEEPALIVE` for an RFC 5626 CRLF keepalive, which an SRC on a
+        long-lived TLS connection sends between calls and which must not be
+        mistaken for end of stream.
+        """
         header = await reader.readuntil(b"\r\n\r\n") if not reader.at_eof() else b""
         if not header:
             return None
-        msg = SIPMessage.parse(header)
+        if not header.strip():
+            return _KEEPALIVE
+        msg = SIPMessage.parse(header.lstrip(b"\r\n"))
         if msg is None:
             return None
         clen = msg.content_length()
@@ -217,14 +283,18 @@ class SIPRECServer:
     # ---- dispatch ------------------------------------------------------
 
     async def _dispatch(self, msg: SIPMessage, local_ip: str,
-                        reply: Callable[[bytes], None]):
+                        reply: Callable[[bytes], None],
+                        peer_ip: Optional[str] = None,
+                        transport: str = "udp"):
         if not msg.is_request:
             return
         method = msg.method
         advertise_ip = self._public_ip or local_ip
         try:
+            if not self._admit(msg, peer_ip, transport, reply):
+                return
             if method == "INVITE":
-                await self._on_invite(msg, advertise_ip, reply)
+                await self._on_invite(msg, advertise_ip, reply, peer_ip, transport)
             elif method == "BYE":
                 await self._on_bye(msg, reply)
             elif method == "ACK":
@@ -244,8 +314,75 @@ class SIPRECServer:
             logger.error("Error handling %s: %s", method, e, exc_info=True)
             reply(self._response(msg, 500, "Server Internal Error"))
 
+    def _admit(self, msg: SIPMessage, peer_ip: Optional[str], transport: str,
+               reply: Callable[[bytes], None]) -> bool:
+        """Apply the allowlist, overload limit and digest auth.
+
+        Returns True to carry on with the request. Otherwise the response
+        has been sent (or, for ACK, nothing is owed) and the request stops.
+        """
+        method = msg.method
+        call_id = msg.get("Call-ID")
+        if not self.allowlist.allows(peer_ip):
+            self.access_stats["forbidden_source"] += 1
+            logger.warning("403 %s from %s: source not in access.allowed_sources "
+                           "(call_id=%s)", method, peer_ip, call_id)
+            if method != "ACK":
+                reply(self._response(msg, 403, "Forbidden"))
+            return False
+
+        session = self.sessions.get(call_id)
+        if session is not None:
+            # In-dialog. With digest on, the dialog was authenticated at its
+            # INVITE and later requests are not challenged. Without an
+            # allowlist, hold them to that INVITE's source address. With one,
+            # any allowlisted source may continue the dialog: an SRC cluster
+            # can send the re-INVITE from a different node than the INVITE.
+            if (self.digest and not self.allowlist.enabled
+                    and session.source_ip and peer_ip != session.source_ip):
+                self.access_stats["forbidden_source"] += 1
+                logger.warning("403 %s for call_id=%s from %s: dialog belongs to %s",
+                               method, call_id, peer_ip, session.source_ip)
+                if method != "ACK":
+                    reply(self._response(msg, 403, "Forbidden"))
+                return False
+            return True
+
+        if method != "INVITE":
+            return True
+        if (msg.get("Call-ID"), msg.get("CSeq")) in self._responses:
+            return True  # retransmission of an INVITE we already answered
+
+        limit = getattr(self.config.server, "max_sessions", 0)
+        if limit and len(self.sessions) >= limit:
+            self.access_stats["overload_rejected"] += 1
+            logger.warning("503 INVITE call_id=%s: %d live sessions (max_sessions=%d)",
+                           call_id, len(self.sessions), limit)
+            reply(self._response(msg, 503, "Service Unavailable",
+                                 extra_headers=[("Retry-After", "30")]))
+            return False
+
+        if self.digest is not None:
+            result = self.digest.verify("INVITE", msg.ruri, msg.get("Authorization"))
+            if not result.ok:
+                if msg.get("Authorization"):
+                    self.access_stats["auth_failed"] += 1
+                    logger.warning("401 INVITE call_id=%s from %s: %s (user %r)",
+                                   call_id, peer_ip, result.reason, result.username)
+                else:
+                    self.access_stats["auth_challenged"] += 1
+                    logger.info("401 INVITE call_id=%s from %s: challenge",
+                                call_id, peer_ip)
+                reply(self._response(
+                    msg, 401, "Unauthorized",
+                    extra_headers=[("WWW-Authenticate", v)
+                                   for v in self.digest.challenges(stale=result.stale)]))
+                return False
+        return True
+
     async def _on_invite(self, msg: SIPMessage, advertise_ip: str,
-                         reply: Callable[[bytes], None]):
+                         reply: Callable[[bytes], None],
+                         peer_ip: Optional[str] = None, transport: str = "udp"):
         call_id = msg.get("Call-ID")
         cseq = msg.get("CSeq")
         key = (call_id, cseq)
@@ -271,6 +408,8 @@ class SIPRECServer:
                            self.config.rtp.srtp, sorted(SUITES))
             return
         session = SIPRECSession(call_id)
+        session.source_ip = peer_ip
+        session.transport = transport
         session.raw_offer_sdp = sdp or ""
         session.raw_rs_metadata = rs_text or ""
         session.remote_uri = _uri(msg.get("From"))
@@ -483,7 +622,8 @@ class SIPRECServer:
 
     def _response(self, req: SIPMessage, code: int, reason: str,
                   body: bytes = b"", content_type: Optional[str] = None,
-                  add_contact_ip: Optional[str] = None) -> bytes:
+                  add_contact_ip: Optional[str] = None,
+                  extra_headers: Optional[List[Tuple[str, str]]] = None) -> bytes:
         lines = [f"SIP/2.0 {code} {reason}"]
         # Echo Via (all), Record-Route, From, Call-ID, CSeq verbatim.
         for via in req.get_all("Via"):
@@ -499,6 +639,9 @@ class SIPRECServer:
         lines.append(f"CSeq: {req.get('CSeq')}")
         if add_contact_ip:
             lines.append(f"Contact: {self._contact(req, add_contact_ip)}")
+        for name, value in extra_headers or ():
+            lines.append(f"{name}: {value}")
+        lines.append(f"Server: {self.config.server.user_agent}")
         if content_type:
             lines.append(f"Content-Type: {content_type}")
         lines.append(f"Content-Length: {len(body)}")
@@ -568,7 +711,11 @@ class _UDPProtocol(asyncio.DatagramProtocol):
         def reply(out: bytes):
             self._transport.sendto(out, addr)
 
-        asyncio.create_task(self._server._dispatch(msg, local_ip, reply))
+        asyncio.create_task(self._server._dispatch(
+            msg, local_ip, reply, peer_ip=addr[0], transport="udp"))
+
+
+_KEEPALIVE = object()  # sentinel: a CRLF keepalive on a stream transport
 
 
 def _uri(header_value: str) -> str:
