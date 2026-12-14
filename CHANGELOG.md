@@ -4,6 +4,41 @@ All notable changes to this project are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project loosely follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+> Test counts inside dated entries below are point-in-time figures for
+> that entry. The suite currently collects **205 tests**.
+
+### 2026-12-14 SDES SRTP media
+
+First opened 2026-09-12, rebased onto the core-05 port.
+
+- **SRTP receive** (RFC 3711, SDES keying per RFC 4568). An `RTP/SAVP`
+  m-line is answered SAVP with the first supported `a=crypto` suite
+  (`AES_CM_128_HMAC_SHA1_80/_32`, `AES_256_CM_HMAC_SHA1_80/_32`) and a
+  fresh answer key; media is authenticated and decrypted before the
+  existing depacketizer. Mixed AVP/SAVP offers work per m-line; re-offers
+  rekey the live recorder.
+- **`rtp.srtp`** policy: `allow` (default) | `require` | `off`. Offers
+  outside policy, or SAVP with no supported suite, get `488`.
+- `stream_provenance` attachments now carry `transport` (`RTP/AVP` or
+  `RTP/SAVP`) and, for SRTP, `srtp_suite`. Never the key.
+- **SDES keys never reach the vCon.** `siprec_wire` SDP has every
+  `inline:` key replaced with `[redacted]`; `session_metadata` and
+  `sip-message-trace` `media_streams` drop `crypto` and `srtp_answer` and
+  keep only the suite names.
+- **Payload types decode by the offer's `a=rtpmap` name**, falling back to
+  the RFC 3551 static table only for unmapped types. A published SIPREC
+  offer names payload type 8 (static PCMA) `PCMU/8000`; it is now answered
+  `8 PCMU` and decoded as mu-law, where before it was answered PCMA and
+  decoded as A-law.
+- Unhandled payload types (telephone-event, comfort noise) are counted per
+  type in `stats()["skipped_payload_types"]` and warned once per type.
+- The SRTP rollover counter advances only after a packet authenticates
+  (RFC 3711 3.3.1), so one corrupt packet cannot desynchronise the stream.
+- `cryptography` declared in `requirements.txt` (signing already used it).
+- Not included: AES-GCM suites, MKI, replay window, DTLS-SRTP.
+
 ## [2.0.0]
 
 ### 2026-11-01 Port to vCon core-05 (syntax 0.5.0)
@@ -43,10 +78,7 @@ replaces the `vcon>=0.10.0,<1` safety pin from #13.
 - Fixed `setup.py` description (named core-02) and `docs/ONBOARDING.md`.
 - Version 1.0.0 to 2.0.0.
 
-## [Unreleased]
-
-> Test counts inside dated entries below are point-in-time figures for
-> that entry. The suite currently collects **180 tests**.
+## Before 2.0.0
 
 ### 2026-09-26 Require vcon 0.10.0
 

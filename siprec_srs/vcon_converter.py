@@ -35,11 +35,32 @@ from .vcon_extensions import (
     add_sip_message_trace,
     annotate_dialog_with_sip,
 )
+from .srtp import redact_sdes_keys
 
 logger = logging.getLogger(__name__)
 
 # draft-ietf-vcon-vcon-core-05
 SYNTAX_VERSION = "0.5.0"
+
+
+def public_media_streams(streams: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """`media_streams` with SDES key material removed, for writing to a vCon.
+
+    The parsed offer keeps every `a=crypto` key (`crypto`) and the answer key
+    we generated (`srtp_answer`) so the recorder can decrypt. Neither may
+    reach the vCon. The suite names are kept; they say how the leg was
+    protected without saying how to decrypt it.
+    """
+    out = []
+    for stream in streams or []:
+        clean = {k: v for k, v in stream.items()
+                 if k not in ("crypto", "srtp_answer")}
+        if stream.get("crypto"):
+            clean["crypto_suites"] = [c.get("suite") for c in stream["crypto"]]
+        if stream.get("srtp_answer"):
+            clean["srtp_suite"] = stream["srtp_answer"][1]
+        out.append(clean)
+    return out
 
 
 class VConConverter:
@@ -276,11 +297,12 @@ class VConConverter:
             all_party_indices = list(range(participant_count))
             party_of_stream = self._party_of_stream(session_data)
             rs_keys = session_data.get('rs_keys') or {}
-            label_of_stream = {
-                s['stream_id']: s.get('label')
+            streams_by_id = {
+                s['stream_id']: s
                 for s in session_data.get('media_streams', [])
                 if s.get('stream_id')
             }
+            label_of_stream = {sid: s.get('label') for sid, s in streams_by_id.items()}
 
             # Sort streams for deterministic dialog ordering / party mapping.
             for stream_idx, (stream_id, audio_file_path) in enumerate(
@@ -358,6 +380,14 @@ class VConConverter:
                     provenance["label"] = label
                 if rs_stream_id:
                     provenance["rs_stream_id"] = rs_stream_id
+                # Media transport: RTP/AVP (plain) or RTP/SAVP, and for SRTP
+                # the negotiated SDES suite, so a consumer can tell whether
+                # this leg was encrypted on the wire. Never the key.
+                stream_meta = streams_by_id.get(stream_id, {})
+                if stream_meta.get('profile'):
+                    provenance["transport"] = stream_meta['profile']
+                if stream_meta.get('srtp_answer'):
+                    provenance["srtp_suite"] = stream_meta['srtp_answer'][1]
                 vcon.vcon_dict.setdefault("attachments", []).append({
                     "purpose": "stream_provenance",
                     "start": start_time,
@@ -396,7 +426,8 @@ class VConConverter:
                 'end_time': session_data.get('end_time'),
                 'remote_uri': session_data.get('remote_uri'),
                 'local_uri': session_data.get('local_uri'),
-                'media_streams': session_data.get('media_streams', []),
+                'media_streams': public_media_streams(
+                    session_data.get('media_streams', [])),
                 'source': 'siprec',
             }
 
@@ -435,9 +466,11 @@ class VConConverter:
             # the SDP answer we emitted, and the raw rs-metadata. Lets any vCon
             # viewer show wire-in next to vCon-out (the a=label class of interop
             # bug is diagnosable from one object). Omitted when nothing captured.
+            # SDES keys are redacted: the SDP is kept for interop debugging,
+            # the keys that decrypt the media are not.
             wire = {
-                "offer_sdp": session_data.get("raw_offer_sdp", ""),
-                "answer_sdp": session_data.get("raw_answer_sdp", ""),
+                "offer_sdp": redact_sdes_keys(session_data.get("raw_offer_sdp", "")),
+                "answer_sdp": redact_sdes_keys(session_data.get("raw_answer_sdp", "")),
                 "rs_metadata": session_data.get("raw_rs_metadata", ""),
             }
             if any(wire.values()):
@@ -515,7 +548,8 @@ class VConConverter:
                 recording_session_id=session_data.get('recording_session_id'),
                 remote_uri=session_data.get('remote_uri'),
                 local_uri=session_data.get('local_uri'),
-                media_streams=session_data.get('media_streams', []),
+                media_streams=public_media_streams(
+                    session_data.get('media_streams', [])),
                 start=session_data.get('start_time'),
             )
 

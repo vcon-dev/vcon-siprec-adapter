@@ -26,6 +26,25 @@ _PARTY_UUID_NS = _uuid.UUID("a7c9e5d2-1b3f-4e6a-8c0d-9f2e4b6a8c1d")
 _STATIC_PT = {0: "PCMU", 8: "PCMA", 9: "G722"}
 
 
+def payload_codecs(stream: Dict[str, Any]) -> Dict[int, str]:
+    """{payload type: upper-case encoding name} for one parsed m-line.
+
+    The offer's `a=rtpmap` wins over the RFC 3551 static table. An SRC can
+    pair a static number with a different encoding name (one published
+    SIPREC offer maps payload type 8, statically PCMA, to `PCMU/8000`), and
+    decoding by number alone would then play mu-law audio through the
+    A-law decoder. Static types with no rtpmap fall back to the table.
+    """
+    out: Dict[int, str] = {}
+    for pt in stream.get("payload_types", []):
+        mapped = (stream.get("rtpmap") or {}).get(pt)
+        if mapped:
+            out[pt] = str(mapped["name"]).upper()
+        elif pt in _STATIC_PT:
+            out[pt] = _STATIC_PT[pt]
+    return out
+
+
 def split_multipart(body: bytes, content_type: str) -> Dict[str, bytes]:
     """Split a multipart/mixed body into {subtype: part_body}.
 
@@ -222,10 +241,12 @@ class SIPRECParser:
                         "index": len(streams),
                         "type": "audio",
                         "remote_port": int(fields[1]) if fields[1].isdigit() else 0,
+                        "profile": fields[2],  # RTP/AVP or RTP/SAVP (SRTP)
                         "connection": session_conn,
                         "payload_types": [int(p) for p in fields[3:] if p.isdigit()],
                         "rtpmap": {},
                         "label": None,
+                        "crypto": [],  # RFC 4568 a=crypto offers, in order
                     }
                     streams.append(current)
                 else:
@@ -242,10 +263,41 @@ class SIPRECParser:
                     # RFC 7866 5.2: the label ties this m-line to a <stream>
                     # in the rs-metadata, and MUST be echoed in our answer.
                     current["label"] = val[6:].strip()
+                elif val.startswith("crypto:"):
+                    crypto = self._parse_crypto(val[7:])
+                    if crypto:
+                        current["crypto"].append(crypto)
 
         for s in streams:
             s["codec"] = self._primary_codec(s)
+            s["codecs"] = payload_codecs(s)
         return streams
+
+    def _parse_crypto(self, val: str) -> Optional[Dict[str, Any]]:
+        """Parse an RFC 4568 SDES crypto attribute (after "crypto:").
+
+        `1 AES_CM_128_HMAC_SHA1_80 inline:<b64key>|2^20|1:4 [params]`
+        Returns tag, suite, key (base64 of master key||salt), lifetime, mki,
+        or None if the line is not an inline key we could use.
+        """
+        fields = val.split()
+        if len(fields) < 3 or not fields[0].isdigit():
+            return None
+        tag, suite, key_params = int(fields[0]), fields[1], fields[2]
+        if not key_params.startswith("inline:"):
+            return None  # only inline keys exist in practice
+        key, *extra = key_params[7:].split("|")
+        lifetime = mki = None
+        for part in extra:
+            if ":" in part:
+                idx, length = part.split(":", 1)
+                if idx.isdigit() and length.isdigit():
+                    mki = (int(idx), int(length))
+            else:
+                lifetime = part
+        return {"tag": tag, "suite": suite, "key": key,
+                "lifetime": lifetime, "mki": mki,
+                "params": fields[3:]}
 
     def _conn_addr(self, val: str) -> Optional[str]:
         # c=IN IP4 1.2.3.4

@@ -7,7 +7,8 @@ depacketizes RTP, decodes the payload to 16-bit linear PCM, and writes a WAV.
 
 G.711 (PCMU/PCMA) is decoded with stdlib `audioop` (correct, not hand-rolled).
 Other payload types are written through only if already linear; unknown types
-are counted and skipped. No SRTP (bring-up is plain RTP).
+are counted and skipped. SRTP (SDES-keyed, RFC 3711) is handled by passing
+an `SRTPContext`; packets that fail authentication are counted and dropped.
 """
 
 import asyncio
@@ -17,6 +18,8 @@ import struct
 import wave
 from typing import Dict, Optional, Tuple
 
+from .srtp import SRTPContext, SRTPError
+
 try:  # audioop is stdlib on <=3.12, a pip shim (audioop-lts) on >=3.13
     import audioop
 except ImportError:  # pragma: no cover - depends on Python version
@@ -24,9 +27,11 @@ except ImportError:  # pragma: no cover - depends on Python version
 
 logger = logging.getLogger(__name__)
 
-# Static RTP payload types we can decode to PCM (RFC 3551).
+# Static RTP payload types we can decode to PCM (RFC 3551). Used only when
+# the offer carries no rtpmap for the type.
 PT_PCMU = 0
 PT_PCMA = 8
+_STATIC_CODECS = {PT_PCMU: "PCMU", PT_PCMA: "PCMA"}
 
 # Sequence numbers remembered per SSRC for duplicate detection. Two seconds of
 # 20ms audio: long enough that a duplicate is not missed, short enough that a
@@ -57,8 +62,17 @@ class RTPRecorder:
     def __init__(self, stream_id: str, wav_path: str,
                  bind_host: str = "0.0.0.0", local_port: int = 0,
                  sample_rate: int = 8000,
-                 port_range: Optional[Tuple[int, int]] = None):
+                 port_range: Optional[Tuple[int, int]] = None,
+                 srtp: Optional[SRTPContext] = None,
+                 payload_codecs: Optional[Dict[int, str]] = None):
         self.stream_id = stream_id
+        # {payload type: encoding name} from the offer's rtpmap. Decoding
+        # goes by this name, falling back to the RFC 3551 static table only
+        # for types the offer did not map. Re-assignable on a re-offer.
+        self.payload_codecs: Dict[int, str] = dict(payload_codecs or {})
+        # When set, every packet is SRTP-unprotected before depacketizing.
+        # Re-assignable mid-stream so a re-offer can rekey.
+        self.srtp = srtp
         self.wav_path = wav_path
         self.bind_host = bind_host
         self.local_port = local_port
@@ -70,6 +84,9 @@ class RTPRecorder:
         self.packet_count = 0
         self.bytes_received = 0
         self._decoded_payload_type: Optional[int] = None
+        # Packets skipped per payload type we do not decode (telephone-event,
+        # comfort noise, Opus). Counted so stats() shows they arrived.
+        self.skipped_counts: Dict[int, int] = {}
         # Per-SSRC packet counts. More than one entry means two sources sent to
         # this port, which the WAV cannot represent: they interleave and the
         # audio sounds chopped. See _note_ssrc.
@@ -132,6 +149,14 @@ class RTPRecorder:
 
     def handle_packet(self, data: bytes):
         """Depacketize one RTP packet and append decoded PCM to the WAV."""
+        if self.srtp is not None:
+            try:
+                data = self.srtp.unprotect(data)
+            except SRTPError as e:
+                if self.srtp.auth_failures == 1:
+                    logger.warning("stream %s: SRTP %s (further failures counted silently)",
+                                   self.stream_id, e)
+                return
         if len(data) < 12:
             return
         b0, b1 = data[0], data[1]
@@ -165,21 +190,27 @@ class RTPRecorder:
         self.packet_count += 1
         self.bytes_received += len(payload)
 
+    def codec_for(self, payload_type: int) -> Optional[str]:
+        """Encoding name for a payload type: offer rtpmap first, then static."""
+        return self.payload_codecs.get(payload_type) or _STATIC_CODECS.get(payload_type)
+
     def _decode(self, payload_type: int, payload: bytes) -> Optional[bytes]:
         """Decode a payload to 16-bit linear PCM, or None to skip."""
-        if payload_type == PT_PCMU:
+        codec = self.codec_for(payload_type)
+        if codec == "PCMU":
             self._note_codec(payload_type, "PCMU")
             return audioop.ulaw2lin(payload, 2)
-        if payload_type == PT_PCMA:
+        if codec == "PCMA":
             self._note_codec(payload_type, "PCMA")
             return audioop.alaw2lin(payload, 2)
-        # Unknown / dynamic payload type (e.g. comfort noise, Opus). We only
-        # decode G.711 for bring-up; skip the rest but keep counting so the
-        # operator sees packets arrived.
-        if payload_type != self._decoded_payload_type:
-            logger.warning("stream %s: unhandled RTP payload type %d (skipping)",
-                           self.stream_id, payload_type)
-            self._decoded_payload_type = payload_type
+        # Anything else (telephone-event, comfort noise, Opus): only G.711 is
+        # decoded. Skip it, count it, and warn once per payload type so
+        # interleaved DTMF does not log on every switch.
+        if payload_type not in self.skipped_counts:
+            logger.warning("stream %s: unhandled RTP payload type %d (%s), skipping",
+                           self.stream_id, payload_type, codec or "unmapped")
+            self.skipped_counts[payload_type] = 0
+        self.skipped_counts[payload_type] += 1
         return None
 
     def _note_ssrc(self, ssrc: int):
@@ -261,6 +292,10 @@ class RTPRecorder:
             "duplicate_counts": {f"0x{s:08x}": n
                                  for s, n in self.duplicate_counts.items()},
             "duplicates_dropped": self.duplicate_count,
+            "skipped_payload_types": {str(pt): n
+                                      for pt, n in self.skipped_counts.items()},
+            "srtp": self.srtp.suite if self.srtp else None,
+            "srtp_auth_failures": self.srtp.auth_failures if self.srtp else 0,
         }
 
     @property

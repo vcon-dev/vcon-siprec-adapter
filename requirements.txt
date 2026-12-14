@@ -7,6 +7,9 @@ audioop-lts; python_version >= "3.13"
 # with the wtf_transcription, content-hash and lawful-basis fixes this adapter relies on
 vcon>=1.0.3,<2
 
+# vCon signing (signing.py) and SRTP decrypt (srtp.py)
+cryptography>=42.0
+
 # Configuration and utilities
 pyyaml>=6.0
 python-dotenv>=1.0.0
