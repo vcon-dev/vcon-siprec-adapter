@@ -2,6 +2,7 @@
 Configuration management for SIPREC SRS server.
 """
 
+import ipaddress
 import os
 import yaml
 from typing import Dict, Any, Optional, List
@@ -21,9 +22,52 @@ class ServerConfig:
     sip_port_tls: int = 5061
     tls_cert: Optional[str] = None
     tls_key: Optional[str] = None
+    # Mutual TLS, off by default. When `tls_verify_client` is true the TLS
+    # listener requires a client certificate that chains to `tls_client_ca`;
+    # a client without one fails the handshake. `tls_client_names`, if set,
+    # further requires the certificate's CN or a DNS SAN to be one of them,
+    # which matters when the CA is a public one that signs for anybody.
+    tls_verify_client: bool = False
+    tls_client_ca: Optional[str] = None
+    tls_client_names: List[str] = field(default_factory=list)
+    # Which SIP listeners to open. An SRS that receives SDES keys should run
+    # TLS only: the keys that decrypt the media travel in the SDP.
+    transports: List[str] = field(default_factory=lambda: ["udp", "tcp", "tls"])
     user_agent: str = "SIPREC-SRS/1.0"
+    # New INVITEs beyond this many live sessions get 503 + Retry-After, so
+    # an SRC with SRV failover moves to its next target.
     max_sessions: int = 100
     session_timeout: int = 3600
+
+
+@dataclass
+class DigestAuthConfig:
+    """SIP digest authentication of dialog-creating INVITEs (RFC 3261 22).
+
+    Off by default. The password is a secret: leave `password` null in any
+    file that is committed and supply it through `SIPREC_DIGEST_PASSWORD`.
+    Requests inside a dialog that was authenticated are not challenged again.
+    They must come from the INVITE's source address, or, when an allowlist
+    is set, from any allowlisted source.
+    """
+    enabled: bool = False
+    realm: str = "siprec-srs"
+    username: Optional[str] = None
+    password: Optional[str] = None
+    # Seconds a nonce stays valid. An expired nonce with otherwise correct
+    # credentials is re-challenged with stale=TRUE.
+    nonce_ttl: int = 300
+    # Offered in this order (RFC 8760): "SHA-256", "MD5".
+    algorithms: List[str] = field(default_factory=lambda: ["MD5"])
+
+
+@dataclass
+class AccessConfig:
+    """Who may send SIP to the SRS. Every control here is off by default."""
+    # IPs or CIDRs. Empty: requests are accepted from any source. Non-empty:
+    # a request from anywhere else gets 403 Forbidden.
+    allowed_sources: List[str] = field(default_factory=list)
+    digest: DigestAuthConfig = field(default_factory=DigestAuthConfig)
 
 
 @dataclass
@@ -178,6 +222,7 @@ class LoggingConfig:
 class Config:
     """Main configuration container."""
     server: ServerConfig = field(default_factory=ServerConfig)
+    access: AccessConfig = field(default_factory=AccessConfig)
     storage: StorageConfig = field(default_factory=StorageConfig)
     webhooks: WebhookConfig = field(default_factory=WebhookConfig)
     rtp: RTPConfig = field(default_factory=RTPConfig)
@@ -303,11 +348,35 @@ class ConfigManager:
                 sip_port_tls=server_data.get('sip_port_tls', config.server.sip_port_tls),
                 tls_cert=server_data.get('tls_cert', config.server.tls_cert),
                 tls_key=server_data.get('tls_key', config.server.tls_key),
+                tls_verify_client=server_data.get(
+                    'tls_verify_client', config.server.tls_verify_client),
+                tls_client_ca=server_data.get('tls_client_ca', config.server.tls_client_ca),
+                tls_client_names=list(server_data.get('tls_client_names') or []),
+                transports=[t.lower() for t in server_data.get(
+                    'transports', config.server.transports)],
                 user_agent=server_data.get('user_agent', config.server.user_agent),
                 max_sessions=server_data.get('max_sessions', config.server.max_sessions),
                 session_timeout=server_data.get('session_timeout', config.server.session_timeout)
             )
         
+        # Parse access control (allowlist, digest). The digest password may
+        # come from the environment so it never has to sit in config.yaml.
+        access_data = config_data.get('access') or {}
+        digest_data = access_data.get('digest') or {}
+        config.access = AccessConfig(
+            allowed_sources=[str(x) for x in access_data.get('allowed_sources') or []],
+            digest=DigestAuthConfig(
+                enabled=digest_data.get('enabled', False),
+                realm=digest_data.get('realm', DigestAuthConfig.realm),
+                username=digest_data.get('username')
+                or os.getenv('SIPREC_DIGEST_USERNAME'),
+                password=digest_data.get('password')
+                or os.getenv('SIPREC_DIGEST_PASSWORD'),
+                nonce_ttl=digest_data.get('nonce_ttl', DigestAuthConfig.nonce_ttl),
+                algorithms=[a.upper() for a in digest_data.get('algorithms') or ["MD5"]],
+            ),
+        )
+
         # Parse storage configuration
         if 'storage' in config_data:
             storage_data = config_data['storage']
@@ -444,6 +513,34 @@ class ConfigManager:
         if config.server.tls_key and not Path(config.server.tls_key).exists():
             errors.append(f"TLS key file not found: {config.server.tls_key}")
         
+        # Transports, mutual TLS, access control.
+        for t in config.server.transports:
+            if t not in ('udp', 'tcp', 'tls'):
+                errors.append(f"Unknown transport in server.transports: {t}")
+        if config.server.transports == ['tls'] \
+                and not (config.server.tls_cert and config.server.tls_key):
+            errors.append("server.transports is TLS only but tls_cert/tls_key are unset")
+        if config.server.tls_verify_client:
+            if not config.server.tls_client_ca:
+                errors.append("server.tls_verify_client needs server.tls_client_ca")
+            elif not Path(config.server.tls_client_ca).exists():
+                errors.append(f"TLS client CA file not found: {config.server.tls_client_ca}")
+        for src in config.access.allowed_sources:
+            try:
+                ipaddress.ip_network(src, strict=False)
+            except ValueError:
+                errors.append(f"Invalid access.allowed_sources entry: {src}")
+        digest = config.access.digest
+        if digest.enabled:
+            if not digest.username or not digest.password:
+                errors.append("access.digest.enabled needs username and password "
+                              "(password via SIPREC_DIGEST_PASSWORD)")
+            for alg in digest.algorithms:
+                if alg not in ('MD5', 'SHA-256'):
+                    errors.append(f"Unsupported access.digest algorithm: {alg}")
+            if digest.nonce_ttl <= 0:
+                errors.append("access.digest.nonce_ttl must be positive")
+
         # Validate storage configuration
         if config.storage.create_directories:
             try:

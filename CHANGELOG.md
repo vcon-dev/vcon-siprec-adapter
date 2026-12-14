@@ -7,7 +7,32 @@ project loosely follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 > Test counts inside dated entries below are point-in-time figures for
-> that entry. The suite currently collects **205 tests**.
+> that entry. The suite currently collects **222 tests**.
+
+### 2026-12-14 Transport and access control
+
+Every control is off by default; existing deployments behave as before.
+
+- **`server.transports`**: open any of `udp`, `tcp`, `tls`. Default all
+  three (unchanged). A source that sends SDES keys should get `[tls]`.
+- **Mutual TLS**: `server.tls_verify_client` + `tls_client_ca` require a
+  client certificate chained to that CA; `tls_client_names` optionally pins
+  the CN or a DNS SAN. TLS 1.2 minimum.
+- **Source allowlist**: `access.allowed_sources` (IPs, CIDRs, IPv4-mapped
+  IPv6 handled). Anything else gets `403 Forbidden`.
+- **Digest auth** on dialog-creating INVITEs (`access.digest`): `401` with
+  `WWW-Authenticate` (MD5 and/or SHA-256, `qop=auth`), stateless HMAC
+  nonces, `stale=TRUE` for an expired nonce, replayed nonce counts refused,
+  Request-URI bound. In-dialog requests are not re-challenged; they must
+  come from the INVITE's source, or any allowlisted source when an
+  allowlist is set. Password from `SIPREC_DIGEST_PASSWORD`.
+- **`503 Service Unavailable` + `Retry-After`** for new INVITEs at
+  `server.max_sessions`, which was parsed but never enforced.
+- CRLF keepalives (RFC 5626) on TCP/TLS get a CRLF pong instead of closing
+  the connection.
+- Responses carry `Server: <server.user_agent>`.
+- `config/ucaas-siprec-source.example.yaml`: a complete profile for a
+  UCaaS SIPREC source (TLS only, digest, allowlist, `rtp.srtp: require`).
 
 ### 2026-12-14 SDES SRTP media
 

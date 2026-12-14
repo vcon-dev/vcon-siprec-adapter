@@ -1,0 +1,73 @@
+# Profile: a UCaaS platform that dials out to this SRS with SIPREC (RFC 7866)
+# for every call on an enrolled account. One SRS serves all of the
+# platform's accounts; the tenant comes from the recording metadata.
+#
+# Copy to config.yaml (or pass with --config) and fill in the placeholders.
+# Values below follow the source's published interface: TLS signalling on
+# 5061, server certificate validated by the source, no client certificate,
+# SIP digest on INVITE, source IP allowlist, SDES SRTP media.
+#
+# Secrets are not in this file. Set SIPREC_DIGEST_PASSWORD in the
+# environment.
+
+server:
+  listen_address: "0.0.0.0"
+  sip_port_tls: 5061
+  # Certificate for the SRS host name the source resolves (NAPTR/SRV/A).
+  # The source validates it, so it must chain to a public CA.
+  tls_cert: "/etc/ssl/certs/siprec-srs.pem"
+  tls_key: "/etc/ssl/private/siprec-srs.key"
+  # The source does not present a client certificate, so mutual TLS stays
+  # off. Turn it on only if the source starts sending one.
+  tls_verify_client: false
+  tls_client_ca: null
+  tls_client_names: []
+  # SDES keys travel in the SDP, so no plaintext signalling listener.
+  transports: ["tls"]
+  user_agent: "SIPREC-SRS/1.0"
+  # The source fails over to its next SRV target on 503 or timeout.
+  max_sessions: 100
+
+access:
+  # The source's outbound signalling IPs, supplied at onboarding.
+  allowed_sources:
+    - "192.0.2.0/28"     # placeholder (TEST-NET-1); replace before use
+  digest:
+    enabled: true
+    realm: "siprec-srs"
+    username: "CHANGE_ME"   # agreed at onboarding
+    password: null          # set SIPREC_DIGEST_PASSWORD
+    nonce_ttl: 300
+    algorithms: ["MD5"]
+
+rtp:
+  # Media is SRTP only (SDES, AES_CM_128_HMAC_SHA1_80, PCMU).
+  srtp: "require"
+  port_range_start: 10000
+  port_range_end: 20000
+
+storage:
+  local_path: "./vcons"
+  filename_pattern: "{timestamp}_{call_id}.vcon.json"
+  create_directories: true
+  cleanup_temp_files: true
+
+webhooks:
+  enabled: false
+  dlq_path: "./dlq"
+  endpoints: []
+
+lawful_basis:
+  enabled: true
+  # Deliberately unset. A basis is a decision for the data controller, not
+  # a default; set it here or per tenant before enabling delivery.
+  lawful_basis: null
+
+health:
+  enabled: true
+  host: "127.0.0.1"
+  port: 8080
+
+logging:
+  level: "INFO"
+  file: "./logs/siprec-srs.log"
