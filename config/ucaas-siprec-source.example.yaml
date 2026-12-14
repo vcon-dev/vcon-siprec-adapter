@@ -57,10 +57,48 @@ webhooks:
   dlq_path: "./dlq"
   endpoints: []
 
+# Where the source puts what RFC 7865 has no field for. `ext:` reads the
+# vendor extension block of the rs-metadata (a direct child of <recording>
+# outside the RFC 7865 namespace); `header:` reads the INVITE.
+metadata:
+  source_name: "ucaas-siprec"
+  identifiers:
+    account_id: "ext:accountId"            # account of the user who triggered recording
+    user_id: "ext:userId"                  # that user
+    calling_party_number: "ext:callingPartyNumber"
+    call_type: "ext:callType"
+    system_name: "ext:systemName"
+    # Stays the same across the transfer segments of one call.
+    recording_session_id: "header:X-Alianza-Recording-Session-Id"
+  calling_party: "calling_party_number"
+  # AORs carry the number on an internal host; search should see E.164.
+  tel_e164: true
+
+# One SRS serves every account of the platform. The account comes from the
+# metadata, never from the calling number (numbers move between accounts).
+tenants:
+  enabled: true
+  key: "account_id"
+  map:
+    # One entry per connected account, keyed by its account id.
+    "00000000-0000-4000-8000-000000000000":
+      tenant_id: "example-tenant"
+      active: true
+      # Each tenant's own basis. Until it is set, this tenant's calls are
+      # quarantined rather than delivered.
+      lawful_basis: null
+      # Optional: this tenant's own receivers instead of webhooks.endpoints.
+      # webhook_endpoints:
+      #   - url: "https://example.invalid/vcons"
+
+# Calls with no tenant, an inactive tenant, or no lawful basis land here,
+# never in storage or webhooks.
+quarantine:
+  path: "./quarantine"
+
 lawful_basis:
   enabled: true
-  # Deliberately unset. A basis is a decision for the data controller, not
-  # a default; set it here or per tenant before enabling delivery.
+  # Not used while tenants.enabled is true: each tenant brings its own.
   lawful_basis: null
 
 health:

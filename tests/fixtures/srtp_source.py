@@ -169,3 +169,41 @@ def parse_answer(text: str) -> List[Dict[str, object]]:
         elif line.startswith("a=") and out:
             out[-1]["a"].append(line[2:])
     return out
+
+
+# ---------------------------------------------------------------------------
+# Vendor extension block and session header, as the source documents them
+# ---------------------------------------------------------------------------
+
+# The extension namespace and header name are protocol identifiers the source
+# sends; the SRS itself does not hard-code either (see the profile example).
+VENDOR_NS = "http://www.metaswitch.com/sbc/recording/V1.0"
+SESSION_HEADER = "X-Alianza-Recording-Session-Id"
+
+
+def vendor_block(account_id: str, user_id: str, calling_number: str,
+                 call_type: str = "interconnect",
+                 system_name: str = "orchestration", extra: str = "") -> Tuple[str, str]:
+    """(namespace declaration, extension XML) for rs_metadata().
+
+    The block is a direct child of <recording>; its inner elements are
+    unprefixed, so they sit in the default (RFC 7865) namespace.
+    """
+    xml = f"""
+  <msw:extensiondata>
+    <metaswitchRecordingMetadata>
+      <callType>{call_type}</callType>
+      <callingPartyNumber>{calling_number}</callingPartyNumber>
+      <systemName>{system_name}</systemName>
+      <accountId>{account_id}</accountId>
+      <userId>{user_id}</userId>{extra}
+    </metaswitchRecordingMetadata>
+  </msw:extensiondata>"""
+    return f'xmlns:msw="{VENDOR_NS}"', xml
+
+
+def source_metadata(account_id: str, user_id: str = "user-0001",
+                    calling_number: str = "3615550123", **kw) -> str:
+    """rs-metadata with the vendor block; CALLER's AOR user is 3615550123."""
+    ns, ext = vendor_block(account_id, user_id, calling_number)
+    return rs_metadata(ns_decls=ns, extension_xml=ext, **kw)

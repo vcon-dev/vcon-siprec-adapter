@@ -7,7 +7,38 @@ project loosely follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 > Test counts inside dated entries below are point-in-time figures for
-> that entry. The suite currently collects **232 tests**.
+> that entry. The suite currently collects **242 tests**.
+
+### 2026-12-14 Source metadata, tenants, quarantine, lawful basis enforced
+
+**Behaviour change: the SRS no longer emits a vCon without a
+`lawful_basis` attachment.** Before, with `lawful_basis.lawful_basis` unset
+(or `lawful_basis.enabled: false`) it stored and delivered the vCon without
+one. Now that vCon goes to `quarantine.path` instead. The shipped
+`config.yaml` sets a basis, so a deployment using it is unaffected.
+
+- **Vendor extension blocks** are captured when they sit outside the RFC
+  7865 namespace, not only when named `*Extension`. A block such as
+  `<xx:extensiondata>` was silently dropped before. Unknown children are
+  kept, verbatim, as before.
+- **`metadata.identifiers`** lifts named values out of the vendor block
+  (`ext:<element>` or `ext:a.b`) and the INVITE headers (`header:<Name>`)
+  into a `siprec_identifiers` attachment (JSON object body), not tags.
+  `metadata.calling_party` names the caller; the matching participant
+  becomes the Session originator. `metadata.tel_e164` normalises NANP
+  numbers. INVITE headers are kept on the session minus `Authorization`.
+- **Tenant map** (`tenants`, off by default): the tenant comes from one
+  identifier, never a default. A known, active tenant's vCon carries that
+  tenant's own `lawful_basis` (never the global one), is stored under
+  `<storage.local_path>/<tenant_id>/`, and goes to the tenant's
+  `webhook_endpoints` if set, with `X-Tenant-ID`.
+- **Quarantine**: a missing or unknown tenant key, an inactive tenant, a
+  tenant without a basis, or (tenancy off) no global basis sends the vCon to
+  `quarantine.path` with a `.reason.json` sidecar. It is built with no
+  basis and inline audio, never published, stored or delivered.
+- Session handling moved from `main.py` into `siprec_srs/pipeline.py`
+  (`SessionPipeline`) so the same path is testable end to end.
+- `lawful_basis` values are validated at startup, globally and per tenant.
 
 ### 2026-12-14 Hold and resume inside one recording session
 

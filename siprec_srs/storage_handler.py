@@ -36,9 +36,14 @@ class StorageHandler:
             logger.error(f"Error setting up storage directory: {e}")
             raise
     
-    def save_vcon(self, vcon: Vcon, session_id: str, 
-                  call_id: str = None, custom_filename: str = None) -> Optional[str]:
-        """Save a vCon to the filesystem."""
+    def save_vcon(self, vcon: Vcon, session_id: str,
+                  call_id: str = None, custom_filename: str = None,
+                  subdir: Optional[str] = None) -> Optional[str]:
+        """Save a vCon to the filesystem.
+
+        `subdir` (a tenant id) puts the file under `<local_path>/<subdir>/`.
+        It must already be a single safe path component.
+        """
         try:
             # Generate filename
             if custom_filename:
@@ -51,7 +56,13 @@ class StorageHandler:
                 filename += '.json'
             
             # Create full path
-            file_path = self.storage_path / filename
+            directory = self.storage_path
+            if subdir:
+                if "/" in subdir or "\\" in subdir or subdir in (".", ".."):
+                    raise ValueError(f"unsafe storage subdir {subdir!r}")
+                directory = self.storage_path / subdir
+                directory.mkdir(parents=True, exist_ok=True)
+            file_path = directory / filename
             
             # Save vCon
             vcon.save_to_file(str(file_path))

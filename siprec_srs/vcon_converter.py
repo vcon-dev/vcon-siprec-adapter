@@ -86,8 +86,16 @@ class VConConverter:
         )
 
     def convert_session_to_vcon(self, session_data: Dict[str, Any],
-                               rtp_handler: RTPHandler) -> Optional[Vcon]:
-        """Convert a SIPREC session to vCon format."""
+                               rtp_handler: RTPHandler,
+                               lawful_basis_config: Optional[LawfulBasisConfig] = None,
+                               ) -> Optional[Vcon]:
+        """Convert a SIPREC session to vCon format.
+
+        `lawful_basis_config` overrides the converter's own for this call
+        (a tenant's basis from the tenant map). Optional session_data keys
+        from source metadata: `identifiers`, `tenant_id`, `source_name`,
+        `calling_participant_id`.
+        """
         try:
             vcon = Vcon.build_new()
             # core-05 syntax version. Set explicitly so the output does not
@@ -129,8 +137,10 @@ class VConConverter:
             self._add_audio_dialogs(vcon, session_data, rtp_handler)
             self._add_participant_events(vcon, participants)
             self._add_session_metadata_attachment(vcon, session_data)
+            self._add_identifiers_attachment(vcon, session_data)
             self._add_sip_signaling(vcon, session_data)
-            self._add_lawful_basis(vcon, session_data)
+            self._add_lawful_basis(vcon, session_data,
+                                   lawful_basis_config or self.lawful_basis_config)
 
             self._strip_default_empty_fields(vcon)
 
@@ -209,8 +219,10 @@ class VConConverter:
         """
         party_indices = list(range(len(participants)))
         originator = None
-        calling = find_calling_participant_id(
-            session_data.get('vendor_extension') or vendor)
+        # The caller named by source metadata (metadata.calling_party), else
+        # a NetSapiens-style vendor callingParty node.
+        calling = session_data.get('calling_participant_id') or \
+            find_calling_participant_id(session_data.get('vendor_extension') or vendor)
         if calling:
             for i, p in enumerate(participants):
                 if p.get('id') == calling:
@@ -573,7 +585,37 @@ class VConConverter:
         except Exception as e:
             logger.error(f"Error adding sip_signaling extension data: {e}")
 
-    def _add_lawful_basis(self, vcon: Vcon, session_data: Dict[str, Any]):
+    def _add_identifiers_attachment(self, vcon: Vcon, session_data: Dict[str, Any]):
+        """`siprec_identifiers`: source identifiers and the resolved tenant.
+
+        What a hosted platform's metadata says about the call beyond RFC 7865
+        (account, triggering user, logical call id), lifted out of the vendor
+        block and headers by `metadata.identifiers`. An attachment, not tags,
+        so the values keep their names and stay queryable. Omitted when there
+        is nothing to say.
+        """
+        identifiers = session_data.get('identifiers') or {}
+        tenant_id = session_data.get('tenant_id')
+        if not identifiers and not tenant_id:
+            return
+        body: Dict[str, Any] = {"identifiers": dict(identifiers)}
+        if tenant_id:
+            body["tenant_id"] = tenant_id
+        if session_data.get('source_name'):
+            body["source"] = session_data['source_name']
+        vcon.vcon_dict.setdefault("attachments", []).append({
+            "purpose": "siprec_identifiers",
+            "start": session_data.get('start_time')
+            or datetime.now(timezone.utc).isoformat(),
+            "party": 0,
+            "session": 0,
+            "mediatype": "application/json",
+            "encoding": "json",
+            "body": body,
+        })
+
+    def _add_lawful_basis(self, vcon: Vcon, session_data: Dict[str, Any],
+                          lawful_basis_config: Optional[LawfulBasisConfig] = None):
         """Emit a lawful_basis attachment per draft-howe-vcon-lawful-basis.
 
         Scoped with `party` plus `session` (the one Session for this SIPREC
@@ -585,9 +627,10 @@ class VConConverter:
         "legitimate_interests" default must now set it explicitly — see
         CHANGELOG).
         """
-        if not self.lawful_basis_config.enabled:
+        lb = lawful_basis_config or self.lawful_basis_config
+        if not lb.enabled:
             return
-        if not self.lawful_basis_config.lawful_basis:
+        if not lb.lawful_basis:
             logger.warning(
                 "lawful_basis is enabled but no basis is configured "
                 "(config.yaml `lawful_basis.lawful_basis` or "
@@ -599,11 +642,11 @@ class VConConverter:
         try:
             add_lawful_basis_attachment(
                 vcon.vcon_dict,
-                lawful_basis=self.lawful_basis_config.lawful_basis,
+                lawful_basis=lb.lawful_basis,
                 session_index=0,
-                purposes=self.lawful_basis_config.purposes,
-                expiration=self.lawful_basis_config.expiration,
-                justification=self.lawful_basis_config.justification,
+                purposes=lb.purposes,
+                expiration=lb.expiration,
+                justification=lb.justification,
                 granted_at=session_data.get('start_time')
                 or datetime.now(timezone.utc).isoformat(),
             )

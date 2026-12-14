@@ -8,6 +8,7 @@ import pytest
 from main import SIPRECSRSApp
 from siprec_srs.config import Config, MediaConfig
 from siprec_srs.media_publisher import PublishingError
+from siprec_srs.pipeline import SessionPipeline
 from siprec_srs.vcon_converter import VConConverter
 
 
@@ -62,10 +63,21 @@ async def test_publish_failure_preserves_temp_audio(tmp_path):
         media_config=app.config.media,
         audio_publisher=FailingPublisher(),
     )
+    app.config.lawful_basis.lawful_basis = "legitimate_interests"
+    app.config.quarantine.path = str(tmp_path / "quarantine")
     app.storage_handler = MagicMock()
     app.signer = None
+    app.pipeline = SessionPipeline(app.config, app.vcon_converter,
+                                   app.storage_handler, MagicMock(), signer=None)
 
+    result = await app.pipeline.handle(session)
+
+    assert result.status == "failed"
+    app.storage_handler.save_vcon.assert_not_called()
+    assert not (tmp_path / "quarantine").exists()
+    assert wav.exists()
+
+    # The app's own entry point takes the same path and never raises.
     await app._on_session_complete(session)
-
     app.storage_handler.save_vcon.assert_not_called()
     assert wav.exists()

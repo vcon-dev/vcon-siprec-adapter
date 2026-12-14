@@ -223,6 +223,29 @@ CRLF keepalives (RFC 5626) on TCP and TLS connections get a CRLF pong.
 `config/ucaas-siprec-source.example.yaml` is a complete profile for a UCaaS
 SIPREC source that dials out over TLS with digest auth and SDES SRTP.
 
+### Source metadata, tenants and quarantine
+
+A hosted platform's SIPREC source can carry the account, the triggering user
+and a logical call id outside RFC 7865: in a vendor extension block (any
+direct child of `<recording>` outside the RFC 7865 namespace) or a SIP
+header. `metadata.identifiers` names where each value lives (`ext:accountId`,
+`header:X-Example-Session`); the values go into a `siprec_identifiers`
+attachment. `metadata.calling_party` marks the caller as the Session
+originator; `metadata.tel_e164` normalises NANP numbers.
+
+With `tenants.enabled`, `tenants.key` (one of those identifiers) is looked up
+in `tenants.map`. A known, active tenant's vCon is stored under
+`<storage.local_path>/<tenant_id>/`, sent to that tenant's
+`webhook_endpoints` if set (else the global ones) with an `X-Tenant-ID`
+header, and carries **that tenant's** `lawful_basis`. There is no default
+tenant.
+
+**The SRS never emits a vCon without a `lawful_basis` attachment and never
+invents one.** A call with no applicable basis (tenancy off and no global
+`lawful_basis.lawful_basis`; or an unknown, inactive or basis-less tenant) is
+written to `quarantine.path` with a `.reason.json` sidecar, audio inline and
+no basis, and is not stored with delivered vCons or sent anywhere.
+
 ## Generated vCon Format
 
 A typical signed vCon emitted by this server looks like the following.

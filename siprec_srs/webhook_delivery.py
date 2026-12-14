@@ -62,8 +62,14 @@ class WebhookDelivery:
             logger.error(f"Error stopping webhook delivery: {e}")
     
     async def deliver_vcon(self, vcon: Vcon, session_id: str,
-                          call_id: str = None) -> Dict[str, Any]:
-        """Deliver a vCon to all configured webhook endpoints."""
+                          call_id: str = None,
+                          endpoints: Optional[List[WebhookEndpoint]] = None,
+                          tenant_id: Optional[str] = None) -> Dict[str, Any]:
+        """Deliver a vCon to the configured webhook endpoints.
+
+        `endpoints` replaces the global list (a tenant's own endpoints);
+        `tenant_id` is sent as `X-Tenant-ID` so a shared receiver can route.
+        """
         if not self.config.enabled or not self.session:
             return {'status': 'disabled', 'endpoints': []}
 
@@ -83,10 +89,11 @@ class WebhookDelivery:
             'endpoints': [],
         }
 
-        for endpoint in self.config.endpoints:
+        for endpoint in (self.config.endpoints if endpoints is None else endpoints):
             try:
                 result = await self._deliver_to_endpoint(
-                    body_bytes, idempotency_key, endpoint, session_id, call_id
+                    body_bytes, idempotency_key, endpoint, session_id, call_id,
+                    tenant_id=tenant_id,
                 )
                 results['endpoints'].append(result)
             except Exception as e:
@@ -150,6 +157,7 @@ class WebhookDelivery:
         endpoint: WebhookEndpoint,
         session_id: str,
         call_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Deliver pre-serialized body to a specific endpoint with retries."""
         result = {
@@ -162,6 +170,8 @@ class WebhookDelivery:
         headers = self._build_headers(
             endpoint, body_bytes, idempotency_key, session_id, call_id
         )
+        if tenant_id:
+            headers['X-Tenant-ID'] = tenant_id
 
         for attempt in range(endpoint.retry_attempts + 1):
             result['attempts'] = attempt + 1
