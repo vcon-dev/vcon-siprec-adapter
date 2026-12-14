@@ -246,6 +246,27 @@ invents one.** A call with no applicable basis (tenancy off and no global
 written to `quarantine.path` with a `.reason.json` sidecar, audio inline and
 no basis, and is not stored with delivered vCons or sent anywhere.
 
+### Transfer segments
+
+Some SRCs open a new SIPREC session for each transfer segment (new INVITE,
+Call-ID and metadata session) and keep one value the same across them, often
+a header, without a BYE on the previous segment. With `segments.enabled` and
+`segments.key` naming that value (an identifier from `metadata.identifiers`):
+
+- a new segment ends any live session with the same key (`end_previous`);
+- a segment with no RTP for `idle_timeout` seconds ends without a BYE,
+  unless every stream is on hold;
+- `window` seconds after the last segment ends, with none still live, the
+  segments are emitted as **one vCon**: one Session Object per segment, in
+  order, each with its own `session_id` (Recording-Session id, SIP Call-ID),
+  each later Session referencing the one before as `precursor`; parties
+  merged across segments by uuid, AOR or tel; the `lawful_basis` attachment
+  covers every Session. Segments that disagree on the tenant are
+  quarantined.
+
+A segment that ends after its call was emitted becomes a second vCon; both
+carry the key in `siprec_identifiers`.
+
 ## Generated vCon Format
 
 A typical signed vCon emitted by this server looks like the following.

@@ -152,6 +152,17 @@ tenants:
   #     lawful_basis: {lawful_basis: "contract", purposes: ["recording"]}
   #     webhook_endpoints: [{url: "https://tenant-a.example/vcons"}]
 
+# Join the SIPREC sessions of one logical call into one vCon (off by
+# default). For SRCs that open a new session per transfer segment and keep
+# one value the same across them. One Session Object per segment; each
+# later Session references the one before as its precursor.
+segments:
+  enabled: false
+  key: null              # an identifier name from metadata.identifiers
+  window: 30             # seconds after the last segment ends, none live
+  end_previous: true     # a new segment ends a live one with the same key
+  idle_timeout: null     # seconds without RTP that end a segment (not while held)
+
 # vCons that must not be delivered: no lawful basis applies, or the tenant is
 # unknown or inactive. Written here with a .reason.json sidecar, audio inline,
 # never stored with delivered vCons or sent to a webhook.

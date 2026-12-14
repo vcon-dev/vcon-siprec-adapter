@@ -22,7 +22,7 @@ from siprec_srs.storage_handler import StorageHandler
 from siprec_srs.webhook_delivery import WebhookDelivery
 from siprec_srs.health_server import HealthServer
 from siprec_srs.signing import Signer, SigningError
-from siprec_srs.pipeline import SessionPipeline
+from siprec_srs.pipeline import SegmentJoiner, SessionPipeline
 
 
 class SIPRECSRSApp:
@@ -69,6 +69,7 @@ class SIPRECSRSApp:
         self.pipeline = SessionPipeline(
             config, self.vcon_converter, self.storage_handler,
             self.webhook_delivery, signer=self.signer)
+        self.joiner: Optional[SegmentJoiner] = None
         self.running = False
         
         # Set up logging
@@ -134,6 +135,10 @@ class SIPRECSRSApp:
             
             # Start SIP server
             self.sip_server = SIPRECServer(self.config)
+            if self.config.segments.enabled:
+                self.joiner = SegmentJoiner(
+                    self.config.segments.window, self.sip_server.segment_key,
+                    self.pipeline.handle_segments, self.sip_server.live_segment_keys)
             self.sip_server.set_session_complete_callback(self._on_session_complete)
             await self.sip_server.start()
             
@@ -158,6 +163,10 @@ class SIPRECSRSApp:
             # Stop SIP server
             if self.sip_server:
                 await self.sip_server.stop()
+
+            # Emit any transfer segments still waiting out their window.
+            if self.joiner is not None:
+                await self.joiner.flush()
             
             # Stop health server
             if self.health_server is not None:
@@ -179,7 +188,10 @@ class SIPRECSRSApp:
         quarantines it. See siprec_srs/pipeline.py.
         """
         try:
-            await self.pipeline.handle(session)
+            if self.joiner is not None:
+                await self.joiner.add(session)
+            else:
+                await self.pipeline.handle(session)
         except Exception as e:
             logging.error(f"Error processing session {session.session_id}: {e}",
                           exc_info=True)
