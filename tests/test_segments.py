@@ -331,3 +331,20 @@ def test_profile_example_joins_on_the_session_header(monkeypatch, tmp_path):
     cfg.server.transports = ["udp"]
     cfg.storage.local_path = str(tmp_path / "v")
     assert mgr.validate_config(cfg)
+
+
+@pytest.mark.asyncio
+async def test_joiner_survives_an_emit_failure(caplog):
+    calls = []
+
+    async def emit(group):
+        calls.append([s.session_id for s in group])
+        if group[0].session_id == "bad":
+            raise RuntimeError("storage down")
+        return group
+    j = SegmentJoiner(0.05, lambda s: s.key, emit)
+    await j.add(_seg("bad", "A", "t1"))
+    await j.add(_seg("good", "B", "t2"))
+    await asyncio.sleep(0.2)
+    assert calls == [["bad"], ["good"]]
+    assert "Emitting segments ['bad'] (key A) failed" in caplog.text

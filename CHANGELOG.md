@@ -7,7 +7,7 @@ project loosely follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 > Test counts inside dated entries below are point-in-time figures for
-> that entry. The suite currently collects **248 tests**.
+> that entry. The suite currently collects **249 tests**.
 
 ### 2026-12-14 Transfer segments joined into one vCon
 

@@ -243,7 +243,13 @@ class SegmentJoiner:
         if not group:
             return
         group.sort(key=lambda s: s.start_time or "")
-        self.emitted.append(await self.emit(group))
+        try:
+            self.emitted.append(await self.emit(group))
+        except Exception as e:
+            # Runs from a timer, so nothing upstream would see this. Log it
+            # with the sessions involved; their WAVs stay on disk.
+            logger.error("Emitting segments %s (key %s) failed: %s",
+                         [s.session_id for s in group], key, e, exc_info=True)
 
     async def flush(self) -> None:
         """Emit every waiting group now (shutdown)."""
