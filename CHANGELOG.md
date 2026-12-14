@@ -7,7 +7,34 @@ project loosely follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 > Test counts inside dated entries below are point-in-time figures for
-> that entry. The suite currently collects **222 tests**.
+> that entry. The suite currently collects **232 tests**.
+
+### 2026-12-14 Hold and resume inside one recording session
+
+A mid-call re-INVITE (hold, resume, rekey, codec change) keeps one
+recording per stream on one timeline.
+
+- **Answer direction per RFC 3264 6.1.** `parse_sdp` records each
+  m-line's direction (session-level as default). An offer of `inactive`
+  (a hold) or `recvonly` is answered `inactive`; `sendonly` / `sendrecv`
+  are answered `recvonly`. Before, every m-line was answered `recvonly`.
+  An m-line offered on port 0 is answered on port 0 and its recorder kept.
+- **A re-offer that repeats the SRTP key keeps the context and our answer
+  key.** Before, every re-offer rebuilt the context, resetting its
+  rollover counter: after 65536 packets (about 21 minutes) a hold made
+  every later packet fail authentication.
+- **A rekey carries the rollover state on**, and the old key stays as a
+  fallback until 50 packets authenticate under the new one, so packets
+  sealed before the SRC switched are not lost.
+- **The WAV is one timeline.** Gaps are filled with silence: from the RTP
+  timestamps when they agree with the wall clock (loss, skipped
+  telephone-event packets, a hold with the timestamp clock running), from
+  the wall clock when they do not (timestamps paused over a hold, a new
+  SSRC on resume). A timestamp that jumps ahead of real time is not a gap.
+  Before, a hold was spliced out and the audio after it was early.
+- Each recording Dialog `start` is its stream's first RTP packet, not the
+  INVITE time. `stats()` adds `first_packet_at`, `samples_written`,
+  `silence_samples`; `srtp_auth_failures` counts at the recorder.
 
 ### 2026-12-14 Transport and access control
 
