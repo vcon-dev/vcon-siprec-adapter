@@ -91,6 +91,16 @@ tenants:
       # webhook_endpoints:
       #   - url: "https://example.invalid/vcons"
 
+# A transfer starts a new SIPREC session (new INVITE, Call-ID and metadata)
+# without a BYE on the previous one; only the session header stays the same.
+segments:
+  enabled: true
+  key: "recording_session_id"
+  # The values below are operator choices, not published by the source.
+  window: 30
+  end_previous: true
+  idle_timeout: 60
+
 # Calls with no tenant, an inactive tenant, or no lawful basis land here,
 # never in storage or webhooks.
 quarantine:

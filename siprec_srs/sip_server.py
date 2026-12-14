@@ -17,6 +17,7 @@ import base64
 import logging
 import os
 import ssl
+import time
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -26,7 +27,7 @@ from .config import Config
 from .siprec_parser import SIPRECParser, split_multipart
 from .rtp_recorder import RTPRecorder
 from .srtp import SRTPContext, SUITES, choose_crypto
-from .source_metadata import keep_headers
+from .source_metadata import extract_identifiers, keep_headers
 from .sip_auth import (
     DigestAuthenticator,
     SourceAllowlist,
@@ -117,6 +118,10 @@ class SIPRECSession:
         # Headers of the dialog-creating INVITE (first value, lower-case
         # names, credentials removed), for header-sourced identifiers.
         self.invite_headers: Dict[str, str] = {}
+        # Monotonic time of the last signalling on this dialog, and why the
+        # session ended when it was not a BYE.
+        self.last_signal_mono = time.monotonic()
+        self.end_reason = "bye"
         # Raw wire input/output, retained for the interop-debug attachment:
         # what the SRC offered, what we answered, and the raw rs-metadata.
         self.raw_offer_sdp = ""
@@ -157,6 +162,7 @@ class SIPRECServer:
         self._udp_transports: List[asyncio.BaseTransport] = []
         self.tcp_server: Optional[asyncio.AbstractServer] = None
         self.tls_server: Optional[asyncio.AbstractServer] = None
+        self._idle_task: Optional[asyncio.Task] = None
         # transaction dedup: {(call_id, cseq): response_bytes}
         self._responses: Dict[Tuple[str, str], bytes] = {}
         self._public_ip = os.getenv("SIPREC_PUBLIC_IP") or getattr(
@@ -220,6 +226,10 @@ class SIPRECServer:
         elif "tls" in transports:
             logger.warning("TLS listener not started: tls_cert/tls_key unset")
 
+        seg = getattr(self.config, "segments", None)
+        if seg is not None and seg.enabled and seg.idle_timeout:
+            self._idle_task = asyncio.create_task(self._idle_watch(seg.idle_timeout))
+
         logger.info("SIPREC server started successfully")
         logger.info("Listening on %s; source allowlist %s; digest auth %s",
                     ", ".join(opened) or "nothing",
@@ -228,6 +238,9 @@ class SIPRECServer:
                     "on" if self.digest else "off")
 
     async def stop(self):
+        if self._idle_task is not None:
+            self._idle_task.cancel()
+            self._idle_task = None
         for tr in self._udp_transports:
             tr.close()
         for s in self._servers:
@@ -442,8 +455,11 @@ class SIPRECServer:
                               add_contact_ip=advertise_ip)
         self._responses[key] = resp
         reply(resp)
-        logger.info("Answered SIPREC INVITE call_id=%s: %d stream(s), %d participant(s)",
-                    call_id, len(streams), len(session.participants))
+        seg_key = self.segment_key(session)
+        logger.info("Answered SIPREC INVITE call_id=%s: %d stream(s), %d participant(s)%s",
+                    call_id, len(streams), len(session.participants),
+                    f", segment key {seg_key}" if seg_key else "")
+        await self._end_superseded(session, seg_key)
 
     async def _on_reoffer(self, msg: SIPMessage, advertise_ip: str,
                           reply: Callable[[bytes], None],
@@ -462,6 +478,7 @@ class SIPRECServer:
         media in flight is not disturbed. A label we have not seen gets a
         new recorder.
         """
+        session.last_signal_mono = time.monotonic()
         sdp, rs_text = self._split_body(msg)
         if not sdp:
             # No offer to answer (e.g. a keepalive re-INVITE). Metadata-only
@@ -638,16 +655,79 @@ class SIPRECServer:
     async def _on_bye(self, msg: SIPMessage, reply: Callable[[bytes], None]):
         call_id = msg.get("Call-ID")
         reply(self._response(msg, 200, "OK"))
-        session = self.sessions.pop(call_id, None)
+        session = self.sessions.get(call_id)
         if session is None:
+            return  # already ended (superseded or idle), or never existed
+        await self.end_session(session, "bye")
+
+    async def end_session(self, session: "SIPRECSession", reason: str):
+        """Finish a session: BYE, superseded by its next segment, or RTP idle.
+
+        Idempotent: a session is handed to the completion callback once.
+        """
+        if self.sessions.get(session.call_id) is not session:
             return
+        del self.sessions[session.call_id]
+        session.end_reason = reason
         session.stop()
         # drop cached INVITE responses for this dialog
-        self._responses = {k: v for k, v in self._responses.items() if k[0] != call_id}
-        logger.info("Session %s ended (call_id=%s); %d captured stream(s)",
-                    session.session_id, call_id, len(session.get_audio_files()))
+        self._responses = {k: v for k, v in self._responses.items()
+                           if k[0] != session.call_id}
+        logger.info("Session %s ended (call_id=%s, %s); %d captured stream(s)",
+                    session.session_id, session.call_id, reason,
+                    len(session.get_audio_files()))
         if self._on_complete is not None:
             await self._on_complete(session)
+
+    # ---- transfer segments ---------------------------------------------
+
+    def segment_key(self, session: "SIPRECSession") -> Optional[str]:
+        """The value tying this session to the other segments of its call."""
+        seg = getattr(self.config, "segments", None)
+        if seg is None or not seg.enabled or not seg.key:
+            return None
+        return extract_identifiers(self.config.metadata, session.vendor_extension,
+                                   session.invite_headers).get(seg.key)
+
+    def live_segment_keys(self) -> set:
+        return {k for k in (self.segment_key(s) for s in self.sessions.values()) if k}
+
+    async def _end_superseded(self, new: "SIPRECSession", key: Optional[str]):
+        """End live sessions of the same call that `new` follows.
+
+        For SRCs that open the next transfer segment without a BYE on the
+        last one; when they do send the BYE later it finds nothing to end.
+        """
+        seg = getattr(self.config, "segments", None)
+        if not key or seg is None or not seg.end_previous:
+            return
+        for other in list(self.sessions.values()):
+            if other is not new and self.segment_key(other) == key:
+                await self.end_session(other, f"superseded by {new.call_id}")
+
+    async def _idle_watch(self, idle_timeout: float):
+        """End sessions that have had no RTP and no signalling for a while.
+
+        Not applied while every stream of a session is held (`inactive`):
+        a hold can outlast any sensible RTP timeout.
+        """
+        interval = max(0.05, min(5.0, idle_timeout / 4))
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                now = time.monotonic()
+                for session in list(self.sessions.values()):
+                    if session.media_streams and all(
+                            s.get("direction") == "inactive"
+                            for s in session.media_streams):
+                        continue
+                    last = max([session.last_signal_mono] + [
+                        r.last_packet_mono for r in session.recorders.values()
+                        if r.last_packet_mono is not None])
+                    if now - last > idle_timeout:
+                        await self.end_session(session, "rtp idle")
+        except asyncio.CancelledError:
+            pass
 
     # ---- SIP/SDP construction -----------------------------------------
 

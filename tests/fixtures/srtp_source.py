@@ -60,15 +60,16 @@ STREAM_2 = "okpxWCOIEfGU8gBQVpIAMw=="
 
 def rs_metadata(session_id: str = "okpvyCOIEfGU8gBQVpIAMg==",
                 start_time: str = "2026-12-01T15:00:00Z",
-                ns_decls: str = "", extension_xml: str = "") -> str:
+                ns_decls: str = "", extension_xml: str = "",
+                caller: Tuple[str, str] = None, callee: Tuple[str, str] = None) -> str:
     """RFC 7865 metadata. Label 1 is sent by CALLEE, label 2 by CALLER.
 
     `ns_decls` adds namespace declarations to `<recording>`; `extension_xml`
     is appended as the last child of `<recording>`, where a vendor
     extension block sits.
     """
-    caller_pid, caller_aor = CALLER
-    callee_pid, callee_aor = CALLEE
+    caller_pid, caller_aor = caller or CALLER
+    callee_pid, callee_aor = callee or CALLEE
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <recording xmlns="urn:ietf:params:xml:ns:recording:1"{' ' + ns_decls if ns_decls else ''}>
   <datamode>complete</datamode>
@@ -200,6 +201,9 @@ def vendor_block(account_id: str, user_id: str, calling_number: str,
     </metaswitchRecordingMetadata>
   </msw:extensiondata>"""
     return f'xmlns:msw="{VENDOR_NS}"', xml
+
+
+TRANSFER_TARGET = ("okpwGCOIEfGU8gBQVpIANA==", "sip:3615550789@10.0.0.31")
 
 
 def source_metadata(account_id: str, user_id: str = "user-0001",

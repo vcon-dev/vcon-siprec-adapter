@@ -6,7 +6,7 @@ import logging
 import base64
 import hashlib
 import json
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 from datetime import datetime, timezone
 from pathlib import Path
 from vcon import Vcon
@@ -96,64 +96,120 @@ class VConConverter:
         from source metadata: `identifiers`, `tenant_id`, `source_name`,
         `calling_participant_id`.
         """
+        return self.convert_segments_to_vcon([(session_data, rtp_handler)],
+                                             lawful_basis_config)
+
+    def convert_segments_to_vcon(self, segments: List[Tuple[Dict[str, Any], RTPHandler]],
+                                 lawful_basis_config: Optional[LawfulBasisConfig] = None,
+                                 ) -> Optional[Vcon]:
+        """Convert one or more SIPREC sessions of one logical call to a vCon.
+
+        Each SIPREC session (a transfer segment) becomes its own core-05
+        Session Object, in order, holding that segment's recording Dialogs,
+        Events and attachments, with its own `session_id` (Recording-Session
+        id, SIP Call-ID). Session k > 0 references session k-1 as its
+        `precursor`. Parties are merged across segments by identity (uuid,
+        then AOR, then tel), so a caller who stays on through a transfer is
+        one party. The lawful_basis attachment covers every Session.
+        """
         try:
             vcon = Vcon.build_new()
             # core-05 syntax version. Set explicitly so the output does not
             # depend on what the installed library defaults to.
             vcon.vcon_dict["vcon"] = SYNTAX_VERSION
+            party_keys: Dict[str, int] = {}
 
-            rs_keys = session_data.get('rs_keys') or {}
-            vendor = session_data.get('vendor_extension') or {}
-            participants = enrich_participants_from_vendor(
-                session_data.get('participants', []) or [], vendor,
-            )
-            self._add_participants(vcon, participants)
+            for k, (session_data, rtp_handler) in enumerate(segments):
+                rs_keys = session_data.get('rs_keys') or {}
+                vendor = session_data.get('vendor_extension') or {}
+                participants = enrich_participants_from_vendor(
+                    session_data.get('participants', []) or [], vendor,
+                )
+                party_map = self._merge_participants(vcon, participants, party_keys)
 
-            # One SIPREC recording session is one core-05 Session Object. The
-            # per-stream recording Dialogs are added to it below. Created
-            # before any attachment so that attachments can name it.
-            self._add_session(vcon, session_data, participants, vendor)
+                # One SIPREC recording session is one core-05 Session Object.
+                # Created before any attachment so that attachments can name it.
+                session_index = self._add_session(
+                    vcon, session_data, participants, vendor, party_map,
+                    precursor=k - 1 if k else None)
 
-            # Tags attachment built directly: core-05 section 4.6 needs
-            # `party` plus `dialog` or `session` (Vcon.add_tag scopes to every
-            # Session), and the speckit Tags Convention prescribes a
-            # JSON-stringified object body (the lib emits "key:value" strings).
-            # group_id / groupSeq are tagged, not just buried in metadata: a
-            # transfer arrives as several SIPREC sessions and therefore several
-            # vCons, and the group is the only way to find the siblings.
-            self._add_tags_attachment(vcon, {
-                "source": "siprec",
-                "call_id": session_data.get('call_id', ''),
-                "recording_session_id": session_data.get('recording_session_id', ''),
-                "session_id": session_data.get('session_id', ''),
-                "rs_group_id": rs_keys.get('group_id', ''),
-                "rs_session_id": rs_keys.get('session_id', ''),
-                "group_seq": str(vendor.get('groupSeq', '')),
-                "by_action": str(vendor.get('byAction', '')),
-                "xferred_group_id": str(vendor.get('xferredGroupID', '')),
-                "conversion_timestamp": datetime.now(timezone.utc).isoformat(),
-            }, start=session_data.get('start_time'))
+                # Tags attachment built directly: core-05 section 4.6 needs
+                # `party` plus `dialog` or `session` (Vcon.add_tag scopes to
+                # every Session), and the speckit Tags Convention prescribes a
+                # JSON-stringified object body (the lib emits "key:value").
+                # group_id / groupSeq are tagged, not just buried in metadata:
+                # without a segment join, a transfer arrives as several vCons,
+                # and the group is the only way to find the siblings.
+                self._add_tags_attachment(vcon, {
+                    "source": "siprec",
+                    "call_id": session_data.get('call_id', ''),
+                    "recording_session_id": session_data.get('recording_session_id', ''),
+                    "session_id": session_data.get('session_id', ''),
+                    "rs_group_id": rs_keys.get('group_id', ''),
+                    "rs_session_id": rs_keys.get('session_id', ''),
+                    "group_seq": str(vendor.get('groupSeq', '')),
+                    "by_action": str(vendor.get('byAction', '')),
+                    "xferred_group_id": str(vendor.get('xferredGroupID', '')),
+                    "conversion_timestamp": datetime.now(timezone.utc).isoformat(),
+                }, start=session_data.get('start_time'), session_index=session_index)
 
-            self._add_audio_dialogs(vcon, session_data, rtp_handler)
-            self._add_participant_events(vcon, participants)
-            self._add_session_metadata_attachment(vcon, session_data)
-            self._add_identifiers_attachment(vcon, session_data)
-            self._add_sip_signaling(vcon, session_data)
-            self._add_lawful_basis(vcon, session_data,
-                                   lawful_basis_config or self.lawful_basis_config)
+                dialogs = self._add_audio_dialogs(vcon, session_data, rtp_handler,
+                                                  session_index, party_map)
+                self._add_participant_events(vcon, participants, session_index, party_map)
+                self._add_session_metadata_attachment(vcon, session_data, session_index)
+                self._add_identifiers_attachment(vcon, session_data, session_index)
+                self._add_sip_signaling(vcon, session_data, session_index, dialogs)
+
+            self._add_lawful_basis(
+                vcon, segments[0][0], lawful_basis_config or self.lawful_basis_config,
+                session_index=0 if len(segments) == 1 else list(range(len(segments))))
 
             self._strip_default_empty_fields(vcon)
 
             # Spec compliance is enforced by the test suite against the
             # vendored Appendix C schema; this method does not gate output on
             # the lib's validator.
-            logger.info(f"Successfully converted session {session_data.get('session_id')} to vCon")
+            logger.info("Successfully converted %s to vCon",
+                        ", ".join(str(sd.get('session_id')) for sd, _ in segments))
             return vcon
-            
+
         except Exception as e:
             logger.error(f"Error converting session to vCon: {e}")
             return None
-    
+
+    @staticmethod
+    def _party_key(participant: Dict[str, Any]) -> Optional[str]:
+        """Identity for merging parties across segments, or None (no merge)."""
+        for field_name in ('uuid', 'uri', 'tel'):
+            value = participant.get(field_name)
+            if value:
+                return f"{field_name}:{str(value).lower()}"
+        return None
+
+    def _merge_participants(self, vcon: Vcon, participants: List[Dict[str, Any]],
+                            party_keys: Dict[str, int]) -> List[int]:
+        """Add new parties; return {segment position -> vCon party index}.
+
+        Merging is across segments only: two participants of the same
+        segment stay two parties even if they share an identity, exactly as
+        a single-segment vCon always had them.
+        """
+        party_map: List[int] = []
+        used: set = set()
+        for participant in participants:
+            key = self._party_key(participant)
+            if key is not None and key in party_keys and party_keys[key] not in used:
+                party_map.append(party_keys[key])
+                used.add(party_keys[key])
+                continue
+            index = len(vcon.vcon_dict.get("parties", []))
+            self._add_participants(vcon, [participant])
+            if key is not None:
+                party_keys.setdefault(key, index)
+            party_map.append(index)
+            used.add(index)
+        return party_map
+
     def _add_participants(self, vcon: Vcon, participants: List[Dict[str, Any]]):
         """Add participants to the vCon.
 
@@ -204,7 +260,9 @@ class VConConverter:
 
     def _add_session(self, vcon: Vcon, session_data: Dict[str, Any],
                      participants: List[Dict[str, Any]],
-                     vendor: Dict[str, Any]) -> int:
+                     vendor: Dict[str, Any],
+                     party_map: Optional[List[int]] = None,
+                     precursor: Optional[int] = None) -> int:
         """Add the Session Object for this SIPREC recording session.
 
         * `parties` are the receivers: every participant of the recorded call.
@@ -217,7 +275,8 @@ class VConConverter:
           because every Dialog is a stream of this one session, so it lives on
           the Session and not on the Dialogs.
         """
-        party_indices = list(range(len(participants)))
+        party_indices = list(party_map) if party_map is not None \
+            else list(range(len(participants)))
         originator = None
         # The caller named by source metadata (metadata.calling_party), else
         # a NetSapiens-style vendor callingParty node.
@@ -226,7 +285,8 @@ class VConConverter:
         if calling:
             for i, p in enumerate(participants):
                 if p.get('id') == calling:
-                    originator = i if i != 0 else None
+                    idx = party_indices[i]
+                    originator = idx if idx != party_indices[0] else None
                     break
 
         recording_session_id = session_data.get('recording_session_id') or ''
@@ -242,10 +302,16 @@ class VConConverter:
             parties=party_indices or None,
             originator=originator,
             session_id=session_id,
+            # A transfer segment follows the segment before it.
+            sessions=[{"session": precursor, "type": "precursor",
+                       "description": "previous transfer segment"}]
+            if precursor is not None else None,
         ))
 
     def _add_participant_events(self, vcon: Vcon,
-                                participants: List[Dict[str, Any]]) -> None:
+                                participants: List[Dict[str, Any]],
+                                session_index: int = 0,
+                                party_map: Optional[List[int]] = None) -> None:
         """Turn SIPREC join/leave metadata into `join` and `drop` Events.
 
         Source: RFC 7865 `associate-time` / `disassociate-time`. A participant
@@ -259,7 +325,8 @@ class VConConverter:
                 when = p.get(key)
                 if when:
                     vcon.add_event(Event(
-                        type=etype, time=when, sessions=0, party=i))
+                        type=etype, time=when, sessions=session_index,
+                        party=party_map[i] if party_map is not None else i))
 
     def _party_of_stream(self, session_data: Dict[str, Any]) -> Dict[str, int]:
         """{capture stream_id: party index}, from the rs-metadata associations.
@@ -288,26 +355,31 @@ class VConConverter:
         return out
 
     def _add_audio_dialogs(self, vcon: Vcon, session_data: Dict[str, Any],
-                          rtp_handler: RTPHandler):
-        """Add audio dialogs from captured RTP streams."""
+                          rtp_handler: RTPHandler, session_index: int = 0,
+                          party_map: Optional[List[int]] = None) -> List[int]:
+        """Add audio dialogs from captured RTP streams; return their indices."""
+        added: List[int] = []
         if rtp_handler is None:
             logger.warning("No RTP handler available for session")
-            return
+            return added
         try:
             # Get audio files from RTP handler
             audio_files = rtp_handler.get_audio_files()
             
             if not audio_files:
                 logger.warning("No audio files found for session")
-                return
+                return added
             
             # Get session timing
             start_time = session_data.get('start_time', datetime.now(timezone.utc).isoformat())
             end_time = session_data.get('end_time', datetime.now(timezone.utc).isoformat())
             
             participant_count = len(session_data.get('participants', []))
-            all_party_indices = list(range(participant_count))
-            party_of_stream = self._party_of_stream(session_data)
+            if party_map is None:
+                party_map = list(range(participant_count))
+            all_party_indices = list(party_map)
+            party_of_stream = {sid: party_map[i]
+                               for sid, i in self._party_of_stream(session_data).items()}
             rs_keys = session_data.get('rs_keys') or {}
             streams_by_id = {
                 s['stream_id']: s
@@ -348,7 +420,7 @@ class VConConverter:
                         "No rs-metadata stream association for %s; falling back "
                         "to positional party mapping (index %d)",
                         stream_id, stream_idx)
-                    parties_for_stream = [stream_idx]
+                    parties_for_stream = [party_map[stream_idx]]
                 else:
                     parties_for_stream = all_party_indices
 
@@ -383,7 +455,9 @@ class VConConverter:
                     dialog_kwargs["encoding"] = "base64url"
 
                 # Each stream is a recording Dialog referenced by the Session.
-                dialog_index = vcon.add_dialog(Dialog(**dialog_kwargs), session=0)
+                dialog_index = vcon.add_dialog(Dialog(**dialog_kwargs),
+                                               session=session_index)
+                added.append(dialog_index)
 
                 # Stream provenance (RTP capture origin, raw stream id) lives
                 # in an attachment, not on the Dialog object — Dialog has no
@@ -431,8 +505,10 @@ class VConConverter:
         except Exception as e:
             logger.error(f"Error adding audio dialogs: {e}")
             raise
+        return added
     
-    def _add_session_metadata_attachment(self, vcon: Vcon, session_data: Dict[str, Any]):
+    def _add_session_metadata_attachment(self, vcon: Vcon, session_data: Dict[str, Any],
+                                         session_index: int = 0):
         """Add SIPREC session metadata as a vCon attachment.
 
         Per draft-ietf-vcon-vcon-core-05, structured metadata belongs in
@@ -477,7 +553,7 @@ class VConConverter:
                 "purpose": "session_metadata",
                 "start": attachment_start,
                 "party": 0,
-                "session": 0,
+                "session": session_index,
                 "mediatype": "application/json",
                 "encoding": "json",
                 "body": json.dumps(session_info),
@@ -499,7 +575,7 @@ class VConConverter:
                     "purpose": "siprec_wire",
                     "start": attachment_start,
                     "party": 0,
-                    "session": 0,
+                    "session": session_index,
                     "mediatype": "application/json",
                     "encoding": "json",
                     "body": json.dumps(wire),
@@ -510,6 +586,7 @@ class VConConverter:
     
     def _add_tags_attachment(
         self, vcon: Vcon, tags: Dict[str, str], start: Optional[str] = None,
+        session_index: int = 0,
     ):
         """Append a core-05 tags attachment.
 
@@ -524,7 +601,7 @@ class VConConverter:
             "purpose": "tags",
             "start": start or datetime.now(timezone.utc).isoformat(),
             "party": 0,
-            "session": 0,
+            "session": session_index,
             "mediatype": "application/json",
             "encoding": "json",
             "body": json.dumps(clean),
@@ -552,7 +629,9 @@ class VConConverter:
             if dialog.get("meta") == {}:
                 dialog.pop("meta", None)
 
-    def _add_sip_signaling(self, vcon: Vcon, session_data: Dict[str, Any]):
+    def _add_sip_signaling(self, vcon: Vcon, session_data: Dict[str, Any],
+                           session_index: int = 0,
+                           dialogs: Optional[List[int]] = None):
         """Emit sip-signaling extension data (draft-howe-vcon-sip-signaling).
 
         Adds a `sip-message-trace` attachment summarizing the SIPREC INVITE
@@ -572,20 +651,24 @@ class VConConverter:
                 media_streams=public_media_streams(
                     session_data.get('media_streams', [])),
                 start=session_data.get('start_time'),
+                session_index=session_index,
             )
 
             # Stamp Dialog Object extension parameters on every recording.
             # The SIP session identifier is on the Session Object (see
             # _add_session), not repeated on each Dialog: it applies to all of
             # them (core-05 section 4.2.5).
-            for dialog in vcon.dialog:
+            targets = [vcon.dialog[i] for i in dialogs] if dialogs is not None \
+                else vcon.dialog
+            for dialog in targets:
                 if dialog.get('type') == 'recording':
                     annotate_dialog_with_sip(dialog, sip_call_id=call_id)
 
         except Exception as e:
             logger.error(f"Error adding sip_signaling extension data: {e}")
 
-    def _add_identifiers_attachment(self, vcon: Vcon, session_data: Dict[str, Any]):
+    def _add_identifiers_attachment(self, vcon: Vcon, session_data: Dict[str, Any],
+                                    session_index: int = 0):
         """`siprec_identifiers`: source identifiers and the resolved tenant.
 
         What a hosted platform's metadata says about the call beyond RFC 7865
@@ -608,14 +691,15 @@ class VConConverter:
             "start": session_data.get('start_time')
             or datetime.now(timezone.utc).isoformat(),
             "party": 0,
-            "session": 0,
+            "session": session_index,
             "mediatype": "application/json",
             "encoding": "json",
             "body": body,
         })
 
     def _add_lawful_basis(self, vcon: Vcon, session_data: Dict[str, Any],
-                          lawful_basis_config: Optional[LawfulBasisConfig] = None):
+                          lawful_basis_config: Optional[LawfulBasisConfig] = None,
+                          session_index: Any = 0):
         """Emit a lawful_basis attachment per draft-howe-vcon-lawful-basis.
 
         Scoped with `party` plus `session` (the one Session for this SIPREC
@@ -643,7 +727,7 @@ class VConConverter:
             add_lawful_basis_attachment(
                 vcon.vcon_dict,
                 lawful_basis=lb.lawful_basis,
-                session_index=0,
+                session_index=session_index,
                 purposes=lb.purposes,
                 expiration=lb.expiration,
                 justification=lb.justification,

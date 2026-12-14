@@ -7,7 +7,31 @@ project loosely follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 > Test counts inside dated entries below are point-in-time figures for
-> that entry. The suite currently collects **242 tests**.
+> that entry. The suite currently collects **248 tests**.
+
+### 2026-12-14 Transfer segments joined into one vCon
+
+For SRCs that open a new SIPREC session per transfer segment and keep one
+value (a header) the same across them. Off by default (`segments`).
+
+- `segments.key` names that value (an identifier). A new segment ends any
+  live session with the same key (`end_previous`), for SRCs that send no
+  BYE on the previous segment; a later BYE for it gets `200` and does
+  nothing. `idle_timeout` ends a segment with no RTP and no signalling,
+  except while every stream is held.
+- `SegmentJoiner` emits a call `window` seconds after its last segment
+  ended, once no segment with the key is live, as **one vCon**.
+- `VConConverter.convert_segments_to_vcon`: one Session Object per segment
+  with its own `session_id` (Recording-Session id, SIP Call-ID) and
+  Dialogs, Events and attachments scoped to it; Session k references k-1 as
+  `precursor`; parties merged across (never within) segments by uuid, AOR,
+  then tel; one `lawful_basis` attachment covering every Session.
+  `convert_session_to_vcon` is the one-segment case, output unchanged.
+- Segments naming different tenants are quarantined.
+- The server's session end is one idempotent `end_session` (BYE,
+  superseded, idle), so no session is handed on twice.
+- Limitation: a segment that ends after its call was emitted becomes a
+  second vCon; both carry the key in `siprec_identifiers`.
 
 ### 2026-12-14 Source metadata, tenants, quarantine, lawful basis enforced
 

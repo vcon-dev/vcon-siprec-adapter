@@ -119,6 +119,7 @@ class RTPRecorder:
         # so silence is written for gaps (hold, loss, skipped DTMF) rather
         # than butting the audio on either side together.
         self.first_packet_at: Optional[str] = None  # UTC ISO 8601
+        self.last_packet_mono: Optional[float] = None  # for RTP idle checks
         self.samples_written = 0
         self.silence_samples = 0
         self._t0: Optional[float] = None
@@ -220,6 +221,7 @@ class RTPRecorder:
             data = self._unprotect(data)
             if data is None:
                 return
+        self.last_packet_mono = now
         if len(data) < 12:
             return
         b0, b1 = data[0], data[1]

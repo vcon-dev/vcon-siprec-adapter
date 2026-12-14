@@ -243,6 +243,30 @@ class TenancyConfig:
 
 
 @dataclass
+class SegmentsConfig:
+    """Join the SIPREC sessions of one logical call into one vCon (off).
+
+    Some SRCs start a new SIPREC session for each transfer segment (new
+    INVITE, new Call-ID, new metadata session) and keep only one value the
+    same across them, typically a header. `key` names that value as an
+    identifier from `metadata.identifiers`.
+
+    * `window`: seconds to wait after a segment ends, with no segment of the
+      same call still live, before emitting the joined vCon.
+    * `end_previous`: a new segment ends a live one with the same key, for
+      SRCs that start the next segment without a BYE on the last.
+    * `idle_timeout`: seconds with no RTP on any stream that end a segment
+      without a BYE (null: never). Not applied while every stream is held
+      (`inactive`).
+    """
+    enabled: bool = False
+    key: Optional[str] = None
+    window: float = 30.0
+    end_previous: bool = True
+    idle_timeout: Optional[float] = None
+
+
+@dataclass
 class QuarantineConfig:
     """Where vCons that must not be delivered are kept.
 
@@ -299,6 +323,7 @@ class Config:
     signing: SigningConfig = field(default_factory=SigningConfig)
     metadata: MetadataConfig = field(default_factory=MetadataConfig)
     tenants: TenancyConfig = field(default_factory=TenancyConfig)
+    segments: SegmentsConfig = field(default_factory=SegmentsConfig)
     quarantine: QuarantineConfig = field(default_factory=QuarantineConfig)
     health: HealthConfig = field(default_factory=HealthConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
@@ -548,6 +573,15 @@ class ConfigManager:
             key=td.get('key'),
             map=tenant_map,
         )
+        sd = config_data.get('segments') or {}
+        config.segments = SegmentsConfig(
+            enabled=bool(sd.get('enabled', False)),
+            key=sd.get('key'),
+            window=float(sd.get('window', SegmentsConfig.window)),
+            end_previous=bool(sd.get('end_previous', True)),
+            idle_timeout=float(sd['idle_timeout'])
+            if sd.get('idle_timeout') is not None else None,
+        )
         qd = config_data.get('quarantine') or {}
         config.quarantine = QuarantineConfig(
             path=qd.get('path', QuarantineConfig.path))
@@ -674,6 +708,16 @@ class ConfigManager:
                         entry.lawful_basis.lawful_basis not in LAWFUL_BASES:
                     errors.append(f"tenants.map.{key}: unknown lawful_basis "
                                   f"{entry.lawful_basis.lawful_basis!r}")
+        if config.segments.enabled:
+            if not config.segments.key:
+                errors.append("segments.enabled needs segments.key")
+            elif config.segments.key not in config.metadata.identifiers:
+                errors.append(f"segments.key {config.segments.key!r} is not in "
+                              "metadata.identifiers")
+            if config.segments.window < 0:
+                errors.append("segments.window cannot be negative")
+            if config.segments.idle_timeout is not None and config.segments.idle_timeout <= 0:
+                errors.append("segments.idle_timeout must be positive or null")
         if config.lawful_basis.lawful_basis and \
                 config.lawful_basis.lawful_basis not in LAWFUL_BASES:
             errors.append(f"Unknown lawful_basis.lawful_basis "
