@@ -7,7 +7,28 @@ project loosely follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 > Test counts inside dated entries below are point-in-time figures for
-> that entry. The suite currently collects **249 tests**.
+> that entry. The suite currently collects **257 tests**.
+
+### 2026-12-14 Synthetic SIPREC source, end-to-end test
+
+- `tools/synthetic_siprec_source.py`: a UCaaS-shaped SRC. TLS/TCP/UDP,
+  digest challenge answered per INVITE, two `sendonly` SDES-SRTP streams
+  (`8 101`, `rtpmap:8 PCMU/8000`) paced in real time with a sampling clock
+  that runs across a hold, telephone-event in place of audio, rs-metadata
+  with a vendor block, the session header, hold and rekeyed resume, a
+  transfer with no BYE on the first segment. Library (`SyntheticSource`,
+  `run_call`) and CLI (password from `SIPREC_SOURCE_DIGEST_PASSWORD`).
+- `tests/test_synthetic_source.py` runs it against `main.SIPRECSRSApp`
+  configured from `config/ucaas-siprec-source.example.yaml` (TLS only,
+  digest, allowlist, SRTP required, tenant map, segments) with a local
+  webhook receiver: one vCon, to the tenant, two Sessions, exact audio
+  lengths, the tenant's basis, no SDES keys, schema valid. Also: unknown
+  account quarantined, wrong password records nothing, the CLI as a
+  subprocess.
+- `SRTPContext.protect()` (sender side, for the source and tests).
+- The source's wire builders moved from `tests/fixtures/srtp_source.py`
+  into the tool; the fixture re-exports them, so tests and tool share one
+  description of the offer and metadata.
 
 ### 2026-12-14 Transfer segments joined into one vCon
 

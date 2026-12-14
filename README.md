@@ -392,13 +392,37 @@ dedupe retries and DLQ replays safely.
 
 ## Testing SIPREC capture
 
-There is no checked-in SIPp scenario file. Prefer the repo’s loopback
-capture test, which drives INVITE → RTP → BYE → vCon without an external
-SIP stack:
+There is no checked-in SIPp scenario file. The loopback capture test
+drives INVITE → RTP → BYE → vCon without an external SIP stack:
 
 ```bash
 .venv/bin/python -m pytest tests/test_siprec_capture.py -q
 ```
+
+### Synthetic SIPREC source
+
+`tools/synthetic_siprec_source.py` plays a UCaaS SIPREC source end to end:
+TLS (or TCP/UDP) signalling with `Require: siprec`, a digest challenge
+answered per INVITE, two `sendonly` SDES-SRTP streams with telephone-event,
+rs-metadata with a vendor extension block, a session header that stays the
+same across transfer segments, a hold and rekeyed resume by re-INVITE, and a
+transfer as a new SIPREC session with no BYE on the first.
+
+```bash
+SIPREC_SOURCE_DIGEST_PASSWORD=... python3 tools/synthetic_siprec_source.py \
+    --host srs.example.net --port 5061 --transport tls --ca ca.pem \
+    --digest-user recording-source --account-id <account uuid> \
+    --talk 5 --hold 3 --transfer
+```
+
+It prints a JSON report: Call-IDs, the WAV length the SRS should write per
+segment, how many 401 challenges it answered, every final response.
+
+`tests/test_synthetic_source.py` runs it against the real app configured
+from `config/ucaas-siprec-source.example.yaml` and checks the one vCon that
+comes out: tenant, lawful basis, both Sessions, exact audio lengths, no SDES
+keys. It also proves an unknown account is quarantined and a wrong password
+records nothing.
 
 For live-target debugging, see [`docs/`](docs/) (DigitalOcean runbook,
 capture-window runbook, and complex-call-flow notes).
