@@ -30,10 +30,10 @@ STREAM_B = "lbsSnPDOa4Rqinsp009292"   # label 2, sent by Boba
 def _metadata(participants_first_din=True, associations=True):
     """Real 1.1 correlation block; participant order is the variable."""
     din = (f'<participant participant_id="{DIN}">'
-           f'<nameID aor="sip:1001@dwang.netsapiens.com"><name>Din Djarin</name>'
+           f'<nameID aor="sip:1001@pbx.example.com"><name>Din Djarin</name>'
            f'</nameID></participant>')
     boba = (f'<participant participant_id="{BOBA}">'
-            f'<nameID aor="sip:1002@dwang.netsapiens.com"><name>Boba Fett</name>'
+            f'<nameID aor="sip:1002@pbx.example.com"><name>Boba Fett</name>'
             f'</nameID></participant>')
     order = (din + boba) if participants_first_din else (boba + din)
     assoc = (
@@ -143,13 +143,13 @@ def test_three_streams_labels_out_of_order():
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<recording xmlns="urn:ietf:params:xml:ns:recording:1">'
         f'<participant participant_id="{DIN}"><nameID '
-        f'aor="sip:1001@dwang.netsapiens.com"><name>Din Djarin</name>'
+        f'aor="sip:1001@pbx.example.com"><name>Din Djarin</name>'
         f'</nameID></participant>'
         f'<participant participant_id="{BOBA}"><nameID '
-        f'aor="sip:1002@dwang.netsapiens.com"><name>Boba Fett</name>'
+        f'aor="sip:1002@pbx.example.com"><name>Boba Fett</name>'
         f'</nameID></participant>'
         f'<participant participant_id="{CAROL}"><nameID '
-        f'aor="sip:1003@dwang.netsapiens.com"><name>Carol</name>'
+        f'aor="sip:1003@pbx.example.com"><name>Carol</name>'
         f'</nameID></participant>'
         f'<stream stream_id="{STREAM_B}" session_id="s"><label>2</label></stream>'
         f'<stream stream_id="{S_C}" session_id="s"><label>3</label></stream>'
@@ -172,9 +172,9 @@ def test_participant_id_shape_is_not_interpreted():
     The join reads whatever the metadata says, so both shapes work. Pinned so
     the version-agnosticism is asserted rather than assumed.
     """
-    v10 = _metadata().replace(DIN, "1001@dwang.netsapiens.com")
+    v10 = _metadata().replace(DIN, "1001@pbx.example.com")
     labels = SIPRECParser().parse_stream_labels(v10)
-    assert labels == {"1": "1001@dwang.netsapiens.com", "2": BOBA}
+    assert labels == {"1": "1001@pbx.example.com", "2": BOBA}
 
 
 if __name__ == "__main__":

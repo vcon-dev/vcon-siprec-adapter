@@ -1,7 +1,7 @@
 # Runbook: complex call flow interop, NetSapiens metadata 1.1
 
-Session: **Thu 2026-07-30 10:00-11:00 PT** (13:00 ET, 17:00 UTC) with David Wang,
-Crexendo. Confirmed by David 2026-07-29 17:15 UTC: *"Yes, tomorrow 10:00 Pacific
+Session: **Thu 2026-07-30 10:00-11:00 PT** (13:00 ET, 17:00 UTC) with the partner
+(Crexendo). Confirmed by the partner 2026-07-29 17:15 UTC: *"Yes, tomorrow 10:00 Pacific
 is still a good time for us to connect. May be we can try more complex call
 flow."*
 
@@ -10,7 +10,7 @@ ever, 409KB vCon). CON-705 landed and deployed 18:53 UTC, so per-stream party
 attribution is now correct by rs-metadata rather than by list position. This
 session is the next gate: the flows where 1.1 actually differs from 1.0.
 
-David on what changes in 1.1, 2026-07-29 17:15 UTC:
+The partner on what changes in 1.1, 2026-07-29 17:15 UTC:
 
 - `participant_id` is now the call leg's **SIP Call-ID**, not their system User ID
 - the NS extension **explicitly names caller vs callee**
@@ -23,7 +23,7 @@ David on what changes in 1.1, 2026-07-29 17:15 UTC:
 
 ## 0. READ FIRST: the mechanism is not re-INVITE
 
-Answered by David Wang at 2026-07-29 20:07 UTC, after section 1 below was
+Answered by the partner at 2026-07-29 20:07 UTC, after section 1 below was
 written on the opposite assumption:
 
 > Our side closes the existing SIPREC session start a new SIPREC session upon
@@ -40,7 +40,7 @@ there is still correct and still deployed, and it protects against any SRC that
 *does* re-offer, but it is not what tomorrow exercises. The relevant work is
 cross-session correlation, section 2 gap 3 and CON-708.
 
-Real payload, from David's 20:36 UTC mail, saved verbatim at
+Real payload, from the partner's 20:36 UTC mail, saved verbatim at
 `tests/fixtures/netsapiens_attended_transfer_11.py`:
 
 | Leg | group_id | groupSeq | byAction | parties |
@@ -151,12 +151,12 @@ which shape their transfer actually produces and decide after.
 
 Written 2026-07-29 19:35 UTC, updated 19:50 UTC after items 2, 3, and 4 landed.
 
-1. **Ask David for the flow list and a metadata sample per flow.** Highest value
-   per minute, and it is a question only he can answer. Specifically: which
-   flows he wants to run (supervised/attended transfer, blind transfer,
+1. **Ask the partner for the flow list and a metadata sample per flow.** Highest value
+   per minute, and it is a question only they can answer. Specifically: which
+   flows they want to run (supervised/attended transfer, blind transfer,
    simultaneous ring, conference/barge, hold/resume), whether each is signalled
    as re-INVITE, UPDATE, or a brand-new INVITE, and a raw rs-metadata sample for
-   the transfer case the way he sent the 1.1 sample today. A sample lets us build
+   the transfer case the way they sent the 1.1 sample today. A sample lets us build
    a fixture and pre-validate offline instead of discovering shapes live.
    **Status: drafted in Superhuman as thomas.howe@strolid.com, draft
    `draft002a40f5c89f7244`, not sent. Thomas sends it.**
@@ -169,7 +169,7 @@ Written 2026-07-29 19:35 UTC, updated 19:50 UTC after items 2, 3, and 4 landed.
    the probe is the only check that runs against the real TLS listener.
 5. **Housekeeping that is now overdue** and will muddy evidence if left:
    relock the media allowlist from `0.0.0.0/0` to `132.226.155.215` (real source
-   IP is known now), `pkill tcpdump` (pid 116213, moot since David's own egress
+   IP is known now), `pkill tcpdump` (pid 116213, moot since the partner's own egress
    capture settled the NAT question), and decide on the public
    webhook.site sink before three-party traffic touches it.
 
@@ -204,7 +204,7 @@ In `tests/test_stream_party_mapping.py`:
   listed in a third order, so no positional reading of either list is correct.
   Transfer is where stream order is most likely to stop tracking participants.
 - **1.1 `participant_id` shape.** 1.0 used a system user id
-  (`1003@dwang.netsapiens.com`), 1.1 uses the leg's SIP Call-ID. The join reads
+  (`1003@pbx.example.com`), 1.1 uses the leg's SIP Call-ID. The join reads
   whatever the metadata says, so both work; now asserted rather than assumed.
 
 **Not covered, know this going in:** no test drives RTP *through* a re-offer, so
@@ -220,12 +220,12 @@ Before, from 09:30 PT:
 - `curl http://138.197.42.97:8080/healthz` returns ok, container up, correct commit deployed
 - `docker logs -f siprec-srs` open in one pane for the whole call
 - `ls -la vcons/` noted, so new files are obvious by diff rather than by guess
-- confirm the webhook sink state matches what David was told
+- confirm the webhook sink state matches what the partner was told
 
 During each flow, one flow at a time, and write down the wall-clock start of
 each. For every call capture:
 
-- the SIP trace from David's side (he has been sending `sipflow` / tshark links
+- the SIP trace from the partner's side (they have been sending `sipflow` / tshark links
   unprompted, they have been the most useful artifact of this whole interop)
 - our `Answered SIPREC INVITE ... N stream(s), M participant(s)` line, and
   whether any re-INVITE or UPDATE appeared
@@ -233,7 +233,7 @@ each. For every call capture:
 - the emitted vCon path and byte size. Under ~5KB means an empty shell, which
   is the old failure signature
 - **the raw rs-metadata for that flow**, which we still do not retain, so ask
-  him to paste it as he did today
+  them to paste it as they did today
 
 After each flow, check the vCon for: party count matching the humans actually on
 the call, one dialog per real stream, each dialog's `parties` pointing at the
@@ -243,7 +243,7 @@ Call-ID when a transfer happened.
 ## 6. What counts as success
 
 Not "no errors". This session succeeds if we come out knowing, for each flow
-David runs:
+The partner runs:
 
 1. how NetSapiens signals it (re-INVITE / UPDATE / new INVITE)
 2. whether we answered correctly and captured every stream
@@ -260,9 +260,9 @@ end of the hour.
 
 ## 7. Do not fix live
 
-Judgement from the CON-704 week: David walked his own client to root cause
-himself, and our best contribution was a correct answer plus not changing his
-code. Same posture here. Log, capture, and reproduce offline against a fixture.
+Judgement from the CON-704 week: the partner walked their own client to root cause
+themselves, and our best contribution was a correct answer plus not changing
+their code. Same posture here. Log, capture, and reproduce offline against a fixture.
 The one exception is gap #1 if it is still open at call time, because without an
 SDP answer there is nothing to observe at all.
 

@@ -12,7 +12,7 @@ relationship was unrecoverable from the output.
 This does not decide whether the three should later be assembled into one
 vCon. It makes that decidable, and makes tomorrow's live evidence complete.
 
-Fixtures are David Wang's real 2026-07-29 attended transfer.
+Fixtures are the partner's real 2026-07-29 attended transfer.
 """
 import json
 
@@ -61,12 +61,12 @@ def test_group_sequence_orders_sessions_within_a_group():
 def test_transfer_reference_points_at_the_consultation_group():
     ext = SIPRECParser().parse_vendor_extension(POST_TRANSFER)
     assert ext["byAction"] == "XferSup"
-    assert ext["byUserID"] == "1002@dwang.netsapiens.com"
-    assert ext["byAor"] == "sip:1002@dwang.netsapiens.com"
+    assert ext["byUserID"] == "1002@pbx.example.com"
+    assert ext["byAor"] == "sip:1002@pbx.example.com"
     assert ext["xferredGroupID"] == CONSULT_GROUP
     # NOTE: xferredSessionID carries the same value as xferredGroupID, i.e. the
     # consultation's GROUP id, not its session_id ("20260729201741000664").
-    # Pinned as observed behavior, not endorsed. Raised with David 2026-07-29.
+    # Pinned as observed behavior, not endorsed. Raised with the partner 2026-07-29.
     assert ext["xferredSessionID"] == ext["xferredGroupID"]
 
 

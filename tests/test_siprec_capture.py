@@ -121,7 +121,7 @@ async def test_siprec_invite_rtp_bye_produces_vcon(tmp_path):
     assert rtp_ports, "no 200 OK with SDP answer received"
     assert len(rtp_ports) == 2, f"expected 2 answered streams, got {rtp_ports}"
     # Advertised media ports must fall in the configured firewall range,
-    # else RTP is dropped upstream (the David interop bug, 2026-07-20).
+    # else RTP is dropped upstream (the first partner interop bug, 2026-07-20).
     assert all(cfg.rtp.port_range_start <= p <= cfg.rtp.port_range_end
                for p in rtp_ports), f"RTP ports outside firewall range: {rtp_ports}"
 

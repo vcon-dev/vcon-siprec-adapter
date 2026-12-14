@@ -20,8 +20,8 @@ and the operational runbooks.
 
 Partner-specific NetSapiens bring-up notes are deliberately not kept in this
 repository. They live outside it, in the VCONIC workspace under
-`~/Documents/GitHub/VCONIC/partner-netsapiens/` (for example
-`siprec-integration-david.md`).
+`~/Documents/GitHub/VCONIC/partner-netsapiens/` (the SIPREC integration
+note there).
 
 ## Historical
 
