@@ -410,22 +410,27 @@ drives INVITE → RTP → BYE → vCon without an external SIP stack:
 
 ### Synthetic SIPREC source
 
-`tools/synthetic_siprec_source.py` plays a UCaaS SIPREC source end to end:
-TLS (or TCP/UDP) signalling with `Require: siprec`, a digest challenge
-answered per INVITE, two `sendonly` SDES-SRTP streams with telephone-event,
-rs-metadata with a vendor extension block, a session header that stays the
-same across transfer segments, a hold and rekeyed resume by re-INVITE, and a
-transfer as a new SIPREC session with no BYE on the first.
+`tools/synthetic_siprec_source.py` plays a UCaaS SIPREC source end to end,
+in the shape the source confirmed for production: TLS (or TCP/UDP)
+signalling with `Require: siprec`, a digest challenge answered per INVITE,
+two `sendonly` SDES-SRTP streams with PCMU on payload type 0 (`--codec PCMA`
+for 8) and telephone-event, `c=IN IP4 0.0.0.0` in every offer, rs-metadata
+with a vendor extension block, and a session header. A hold is a re-INVITE
+setting the paused party's stream to `inactive` while the other keeps
+sending; resume sets it back to `sendonly` (`--rekey` for new keys). The
+call ends on one BYE; `--transfer` adds a second SIPREC session with no BYE
+on the first. Every packet is stamped from one sampling clock for the call.
 
 ```bash
 SIPREC_SOURCE_DIGEST_PASSWORD=... python3 tools/synthetic_siprec_source.py \
     --host srs.example.net --port 5061 --transport tls --ca ca.pem \
     --digest-user recording-source --account-id <account uuid> \
-    --talk 5 --hold 3 --transfer
+    --talk 5 --hold 3
 ```
 
 It prints a JSON report: Call-IDs, the WAV length the SRS should write per
-segment, how many 401 challenges it answered, every final response.
+stream of each segment, how many 401 challenges it answered, every final
+response.
 
 `tests/test_synthetic_source.py` runs it against the real app configured
 from `config/ucaas-siprec-source.example.yaml` and checks the one vCon that

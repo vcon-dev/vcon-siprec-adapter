@@ -2,27 +2,34 @@
 """
 A synthetic SIPREC recording client (SRC) shaped like a UCaaS source.
 
-Plays the source's published interface against an SRS, end to end:
+Plays the source's interface against an SRS, end to end, in the shape the
+source confirmed for production:
 
 * SIP over TLS (or TCP/UDP), digest auth answered from a 401 challenge,
   `Require: siprec`, a multipart body of SDP and rs-metadata, a session
   header that stays the same across the transfer segments of one call;
-* two `sendonly` `RTP/SAVP` m-lines, format list `8 101` with
-  `a=rtpmap:8 PCMU/8000`, `telephone-event` on 101, one SDES
-  `AES_CM_128_HMAC_SHA1_80` key per m-line, `a=label:1` / `a=label:2`;
+* two `sendonly` `RTP/SAVP` m-lines with standard static payload types:
+  `0 101`, `a=rtpmap:0 PCMU/8000` (or PCMA on 8 when asked),
+  `telephone-event` on 101, one SDES `AES_CM_128_HMAC_SHA1_80` key per
+  m-line, `a=label:1` / `a=label:2`;
+* `c=IN IP4 0.0.0.0` in every offer, the initial one, the hold and the
+  resume alike: it is not a hold and not where the media comes from;
 * RFC 7865 metadata with a vendor extension block carrying account, user,
   calling number, call type and system name;
-* paced SRTP media on both streams with a timestamp clock that keeps running
+* paced SRTP media with a per-stream timestamp clock that keeps running
   across a hold, telephone-event packets in place of audio for a key press;
-* hold and resume by re-INVITE (`inactive`, then `sendonly` with new keys);
-* transfer as a new SIPREC session with a new Call-ID and metadata session,
-  the same session header, and no BYE on the previous segment.
+* hold by re-INVITE that sets only the paused party's stream to
+  `a=inactive` while the other stream keeps sending; resume sets it back to
+  `a=sendonly` (same keys unless a rekey is asked for);
+* one recording session per call ending in a single BYE; optionally, a
+  transfer as a new SIPREC session with the same session header and no BYE
+  on the previous segment.
 
 Run against an SRS:
 
     SIPREC_SOURCE_DIGEST_PASSWORD=... python3 tools/synthetic_siprec_source.py \\
         --host srs.example.net --port 5061 --transport tls --ca ca.pem \\
-        --digest-user recording-source --account-id <uuid> --hold --transfer
+        --digest-user recording-source --account-id <uuid> --hold 3
 
 The test suite drives the same code (tests/test_synthetic_source.py).
 """
@@ -33,6 +40,7 @@ import argparse
 import asyncio
 import base64
 import json
+import math
 import os
 import re
 import socket
@@ -55,8 +63,10 @@ from siprec_srs.srtp import SRTPContext  # noqa: E402
 # ---------------------------------------------------------------------------
 
 SUITE = "AES_CM_128_HMAC_SHA1_80"
-PT_AUDIO = 8          # as offered; named PCMU by the rtpmap
+PT_AUDIO = 0          # PCMU, RFC 3551 static type
+PT_PCMA = 8           # PCMA, RFC 3551 static type
 PT_DTMF = 101
+CODECS = {"PCMU": PT_AUDIO, "PCMA": PT_PCMA}
 PTIME = 0.02
 SAMPLES = 160
 
@@ -81,23 +91,32 @@ def new_inline_key() -> str:
 
 def offer_sdp(ip: str, ports: Sequence[int], keys: Sequence[str],
               labels: Sequence[str] = ("1", "2"),
-              direction: str = "sendonly", version: int = 1) -> str:
+              direction="sendonly", version: int = 1,
+              conn: str = "0.0.0.0", codec: str = "PCMU") -> str:
+    """The source's SDP offer.
+
+    `direction` is one value for every m-line or one per m-line (a hold
+    pauses one party's stream). `conn` is the session connection address;
+    the source sends `0.0.0.0` in every offer. `ip` goes in the origin line.
+    """
+    directions = [direction] * len(ports) if isinstance(direction, str) else list(direction)
+    pt = CODECS[codec]
     lines = [
         "v=0",
         f"o=orch {version} {version} IN IP4 {ip}",
         "s=-",
-        f"c=IN IP4 {ip}",
+        f"c=IN IP4 {conn}",
         "t=0 0",
     ]
-    for port, key, label in zip(ports, keys, labels):
+    for port, key, label, d in zip(ports, keys, labels, directions):
         lines += [
-            f"m=audio {port} RTP/SAVP {PT_AUDIO} {PT_DTMF}",
-            f"a=rtpmap:{PT_AUDIO} PCMU/8000",
+            f"m=audio {port} RTP/SAVP {pt} {PT_DTMF}",
+            f"a=rtpmap:{pt} {codec}/8000",
             f"a=rtpmap:{PT_DTMF} telephone-event/8000",
             "a=ptime:20",
             f"a=crypto:1 {SUITE} inline:{key}",
             f"a=label:{label}",
-            f"a={direction}",
+            f"a={d}",
         ]
     return "\r\n".join(lines) + "\r\n"
 
@@ -226,7 +245,7 @@ def rtp_header(seq: int, ts: int, ssrc: int, pt: int = PT_AUDIO,
 
 
 def mulaw_tone(n: int = SAMPLES, phase: int = 0) -> bytes:
-    """Non-silent mu-law bytes; A-law decoding of these differs visibly."""
+    """Non-silent G.711 bytes; mu-law and A-law decodings of these differ."""
     return bytes(((i + phase) * 7) & 0xFF for i in range(n))
 
 
@@ -345,13 +364,20 @@ class Segment:
     answer: List[Dict[str, object]] = field(default_factory=list)
     ssrcs: Tuple[int, int] = field(default_factory=lambda: (
         int.from_bytes(os.urandom(4), "big"), int.from_bytes(os.urandom(4), "big")))
-    seq: int = 0
-    ts: int = 0
-    last_sent: Optional[float] = None
     contexts: List[SRTPContext] = field(default_factory=list)
-    packets: int = 0            # audio packets per stream
-    dtmf_packets: int = 0       # telephone-event packets per stream
-    hold_samples: int = 0       # timestamp advance across holds
+    # One sampling clock for the call: a packet's timestamp is the 20 ms
+    # slot it is sent in, counted from the call's first packet, so a paused
+    # stream's clock runs on and both streams share one timeline.
+    t0: Optional[float] = None
+    next_slot: int = 0          # first 20 ms slot not yet used by any stream
+    # Per stream (index 0 is label 1, the callee's audio; 1 is the caller's).
+    directions: List[str] = field(default_factory=lambda: ["sendonly", "sendonly"])
+    seq: List[int] = field(default_factory=lambda: [0, 0])
+    first_ts: List[Optional[int]] = field(default_factory=lambda: [None, None])
+    last_ts: List[Optional[int]] = field(default_factory=lambda: [None, None])
+    dtmf_ts: List[int] = field(default_factory=lambda: [0, 0])
+    packets: List[int] = field(default_factory=lambda: [0, 0])       # audio
+    dtmf_packets: List[int] = field(default_factory=lambda: [0, 0])  # telephone-event
 
 
 class SyntheticSource:
@@ -364,7 +390,8 @@ class SyntheticSource:
                  account_id: str = "00000000-0000-4000-8000-000000000000",
                  user_id: str = "user-0001", calling_number: str = "3615550123",
                  logical_call_id: Optional[str] = None,
-                 rtp_host: Optional[str] = None, timeout: float = 5.0):
+                 rtp_host: Optional[str] = None, timeout: float = 5.0,
+                 codec: str = "PCMU"):
         self.sip = _Transport(host, port, transport, ssl_ctx, server_hostname)
         self.ruri = ruri or f"sip:recorder@{host}:{port}" + (
             ";transport=tls" if transport.upper() == "TLS" else "")
@@ -378,6 +405,7 @@ class SyntheticSource:
         # Address offered for media: the one given, else the local end of the
         # SIP connection (known once it is open).
         self.rtp_host = rtp_host if rtp_host not in (None, "0.0.0.0") else None
+        self.codec = codec
         self.log: List[str] = []       # status lines of every final response
         self.challenges = 0
 
@@ -408,10 +436,11 @@ class SyntheticSource:
                 self.log.append(r.text.split("\r\n", 1)[0])
                 return r
 
-    async def _invite(self, seg: Segment, direction: str = "sendonly") -> Response:
+    async def _invite(self, seg: Segment) -> Response:
         sdp = offer_sdp(self.rtp_host or self.sip.local_host,
                         [self.rtp.getsockname()[1]] * 2, seg.keys,
-                        direction=direction, version=seg.version)
+                        direction=seg.directions, version=seg.version,
+                        codec=self.codec)
         xml = source_metadata(self.account_id, self.user_id, self.calling_number,
                               session_id=seg.rs_session_id, callee=seg.callee)
         body, ctype = multipart(sdp, xml)
@@ -453,15 +482,21 @@ class SyntheticSource:
         seg.contexts = [SRTPContext(SUITE, k) for k in seg.keys]
         return seg
 
-    async def hold(self, seg: Segment) -> Response:
+    async def hold(self, seg: Segment, streams: Sequence[int] = (0,)) -> Response:
+        """Re-INVITE pausing one party: its stream goes `inactive`, the
+        other stays `sendonly`. `c=` stays `0.0.0.0` as in every offer."""
         seg.version += 1
-        return await self._invite(seg, direction="inactive")
+        for i in streams:
+            seg.directions[i] = "inactive"
+        return await self._invite(seg)
 
-    async def resume(self, seg: Segment, rekey: bool = True) -> Response:
+    async def resume(self, seg: Segment, rekey: bool = False) -> Response:
+        """Re-INVITE setting every stream back to `sendonly`."""
         seg.version += 1
+        seg.directions = ["sendonly"] * len(seg.directions)
         if rekey:
             seg.keys = [new_inline_key(), new_inline_key()]
-        resp = await self._invite(seg, direction="sendonly")
+        resp = await self._invite(seg)
         if resp.code == 200:
             seg.answer = parse_answer(resp.text)
             if rekey:
@@ -474,55 +509,80 @@ class SyntheticSource:
         return await self._final()
 
     # -- media --
-    async def talk(self, seg: Segment, seconds: float, dtmf_at: Optional[int] = None):
-        """Paced SRTP on both streams. The timestamp clock keeps running
-        across a hold, like a real sampling clock: the first packet after a
-        pause jumps by the time that passed."""
-        if seg.last_sent is not None:
-            gap = time.monotonic() - seg.last_sent - PTIME
-            if gap > PTIME:
-                jump = int(round(gap / PTIME)) * SAMPLES
-                seg.ts += jump
-                seg.hold_samples += jump
+    async def talk(self, seg: Segment, seconds: float, dtmf_at: Optional[int] = None,
+                   streams: Optional[Sequence[int]] = None):
+        """Paced SRTP on the streams that are `sendonly` (or those given).
+
+        Timestamps come from the call's one sampling clock (see `Segment`),
+        so a stream that was paused resumes at the timestamp real time has
+        reached, as a real SRC's would. Media goes to the port in the SRS's
+        answer, at the address of the answer's `c=` line.
+        """
+        if streams is None:
+            streams = [i for i, d in enumerate(seg.directions) if d == "sendonly"]
+        pt = CODECS[self.codec]
         n = int(round(seconds / PTIME))
-        start = time.monotonic()
-        for i in range(n):
-            delay = start + i * PTIME - time.monotonic()
+        now = time.monotonic()
+        if seg.t0 is None:
+            seg.t0 = now
+        # Start at the next whole slot of the call's clock that no packet has
+        # used yet, so slots never repeat and timestamps stay exact.
+        k0 = max(math.ceil((now - seg.t0) / PTIME - 1e-9), seg.next_slot)
+        for k in range(n):
+            slot = k0 + k
+            delay = seg.t0 + slot * PTIME - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
-            dtmf = dtmf_at is not None and dtmf_at <= i < dtmf_at + 3
-            for idx, (m, ctx, ssrc) in enumerate(zip(seg.answer, seg.contexts, seg.ssrcs)):
+            ts = slot * SAMPLES
+            dtmf = dtmf_at is not None and dtmf_at <= k < dtmf_at + 3
+            for i in streams:
+                m, ctx, ssrc = seg.answer[i], seg.contexts[i], seg.ssrcs[i]
+                if seg.first_ts[i] is None:
+                    seg.first_ts[i] = ts
                 if dtmf:
-                    pkt = rtp_header(seg.seq, seg.ts - (i - dtmf_at) * SAMPLES, ssrc,
-                                     pt=PT_DTMF) + dtmf_event(end=(i == dtmf_at + 2))
+                    # RFC 4733: every packet of one event carries its start.
+                    if k == dtmf_at:
+                        seg.dtmf_ts[i] = ts
+                    pkt = rtp_header(seg.seq[i], seg.dtmf_ts[i], ssrc, pt=PT_DTMF) + \
+                        dtmf_event(end=(k == dtmf_at + 2))
+                    seg.dtmf_packets[i] += 1
                 else:
-                    pkt = rtp_header(seg.seq, seg.ts, ssrc) + mulaw_tone(phase=seg.seq + idx)
+                    pkt = rtp_header(seg.seq[i], ts, ssrc, pt=pt) + \
+                        mulaw_tone(phase=seg.seq[i] + i)
+                    seg.packets[i] += 1
                 self.rtp.sendto(ctx.protect(pkt), (m.get("conn") or self.sip.host, m["port"]))
-            if dtmf:
-                seg.dtmf_packets += 1
-            else:
-                seg.packets += 1
-            seg.seq += 1
-            seg.ts += SAMPLES
-            seg.last_sent = time.monotonic()
+                seg.seq[i] += 1
+                seg.last_ts[i] = ts
+        seg.next_slot = k0 + n
 
     @staticmethod
-    def expected_samples(seg: Segment) -> int:
-        """WAV length the SRS should write per stream for this segment."""
-        return (seg.packets + seg.dtmf_packets) * SAMPLES + seg.hold_samples
+    def expected_samples(seg: Segment) -> List[int]:
+        """WAV length, per stream, the SRS should write for this segment: the
+        span of the stream's timeline from its first packet to its last."""
+        return [0 if f is None else last + SAMPLES - f
+                for f, last in zip(seg.first_ts, seg.last_ts)]
+
+    @classmethod
+    def expected_silence(cls, seg: Segment) -> List[int]:
+        """Of that, the samples the SRS fills in: holds, gaps between talk
+        spurts, and the time telephone-event packets cover."""
+        return [span - p * SAMPLES
+                for span, p in zip(cls.expected_samples(seg), seg.packets)]
 
 
 async def run_call(source: SyntheticSource, *, talk: float = 0.5, hold: float = 0.0,
-                   transfer: bool = False, dtmf: bool = True) -> Dict[str, object]:
-    """One call: talk, optional hold/rekeyed resume, optional transfer, BYE."""
+                   transfer: bool = False, dtmf: bool = True,
+                   rekey: bool = False) -> Dict[str, object]:
+    """One call: talk, an optional hold of one party (the other keeps
+    talking) and resume, an optional transfer, then a single BYE."""
     await source.open()
     try:
         segments = [await source.start_segment(CALLEE)]
         await source.talk(segments[0], talk, dtmf_at=5 if dtmf else None)
         if hold:
-            await source.hold(segments[0])
-            await asyncio.sleep(hold)
-            await source.resume(segments[0], rekey=True)
+            await source.hold(segments[0], streams=(0,))
+            await source.talk(segments[0], hold)           # the other party only
+            await source.resume(segments[0], rekey=rekey)
             await source.talk(segments[0], talk)
         if transfer:
             segments.append(await source.start_segment(TRANSFER_TARGET))
@@ -561,7 +621,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                          "local address)")
     ap.add_argument("--talk", type=float, default=2.0, help="seconds per talk spurt")
     ap.add_argument("--hold", type=float, default=0.0,
-                    help="hold for this many seconds, then resume with new keys")
+                    help="hold one party for this many seconds while the other "
+                         "keeps talking, then resume")
+    ap.add_argument("--rekey", action="store_true",
+                    help="send new SDES keys on resume")
+    ap.add_argument("--codec", default="PCMU", choices=sorted(CODECS),
+                    help="PCMU on payload type 0 (default) or PCMA on 8")
     ap.add_argument("--transfer", action="store_true",
                     help="start a second segment with no BYE on the first")
     args = ap.parse_args(argv)
@@ -580,9 +645,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         digest_user=args.digest_user,
         digest_password=os.getenv("SIPREC_SOURCE_DIGEST_PASSWORD"),
         account_id=args.account_id, user_id=args.user_id,
-        calling_number=args.calling_number, rtp_host=args.rtp_host)
+        calling_number=args.calling_number, rtp_host=args.rtp_host,
+        codec=args.codec)
     report = asyncio.run(run_call(source, talk=args.talk, hold=args.hold,
-                                  transfer=args.transfer))
+                                  transfer=args.transfer, rekey=args.rekey))
     print(json.dumps(report, indent=2))
     return 0 if report["bye"] == 200 else 1
 

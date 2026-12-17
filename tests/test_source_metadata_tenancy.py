@@ -232,7 +232,7 @@ async def _call(cfg, xml, session_header="11111111-2222-3333-4444-555555555555")
         for m, key, ssrc in zip(answer, keys, (1, 2)):
             ctx = SRTPContext(src.SUITE, key)
             for seq in range(10):
-                hdr = struct.pack(">BBHII", 0x80, 8, seq, seq * 160, ssrc)
+                hdr = struct.pack(">BBHII", 0x80, src.PT_AUDIO, seq, seq * 160, ssrc)
                 rtp.sendto(_protect(ctx, hdr, src.mulaw_tone(), 0), ("127.0.0.1", m["port"]))
         await asyncio.sleep(0.1)
         await cli.send(src.request("BYE", "sip:recorder@127.0.0.1", "md-1", 2,

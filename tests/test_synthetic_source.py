@@ -3,10 +3,14 @@ The whole path, end to end, before any sandbox access: the synthetic UCaaS
 SIPREC source (tools/synthetic_siprec_source.py) against the real app
 (main.SIPRECSRSApp) configured from config/ucaas-siprec-source.example.yaml.
 
-TLS on a TLS-only listener, digest challenge answered per segment, source
-allowlist, SRTP on two `sendonly` streams with telephone-event, the vendor
-metadata block, a hold and a rekeyed resume, a transfer with no BYE on the
-first segment, the tenant map, quarantine, and webhook delivery.
+TLS on a TLS-only listener, digest challenge answered per INVITE, source
+allowlist, SRTP on two `sendonly` streams with PCMU on payload type 0 and
+telephone-event, `c=0.0.0.0` in every offer, the vendor metadata block, a
+hold of one party (its stream `inactive`, the other still sending) and the
+resume, the tenant map, quarantine, and webhook delivery. The source's
+production call is one recording session ending in one BYE (segment joining
+off, as in the profile); a transfer with no BYE on the first segment is
+tested too, with joining turned on.
 """
 
 import asyncio
@@ -97,7 +101,7 @@ def _pki(tmp_path):
     return leaf, client
 
 
-def _config(tmp_path, monkeypatch, leaf, webhook_url):
+def _config(tmp_path, monkeypatch, leaf, webhook_url, segments=False):
     monkeypatch.setenv("SIPREC_DIGEST_PASSWORD", DIGEST_PASSWORD)
     cfg = ConfigManager().load_from_file(str(PROFILE))
     # Test plumbing only; the security and media settings are the profile's.
@@ -110,6 +114,7 @@ def _config(tmp_path, monkeypatch, leaf, webhook_url):
             enabled=True, lawful_basis="contract",
             purposes=["recording", "transcription"],
             justification="Recording agreement with the tenant"))}
+    cfg.segments.enabled = segments
     cfg.segments.window = 0.5
     cfg.storage.local_path = str(tmp_path / "vcons")
     cfg.quarantine.path = str(tmp_path / "quarantine")
@@ -158,17 +163,24 @@ def _wav_frames(dialog):
         return w.getnframes()
 
 
+def _frames_by_stream(v, session):
+    """{stream index: WAV frames} for one Session; label 1 is stream 0."""
+    label_of = {a["dialog"]: json.loads(a["body"])["label"] for a in v["attachments"]
+                if a["purpose"] == "stream_provenance"}
+    return {int(label_of[i]) - 1: _wav_frames(v["dialog"][i]) for i in session["dialog"]}
+
+
 @pytest.mark.asyncio
 async def test_synthetic_source_call_with_hold_and_transfer(tmp_path, monkeypatch):
     leaf, client_ctx = _pki(tmp_path)
     receiver = Receiver()
     await receiver.start()
-    cfg = _config(tmp_path, monkeypatch, leaf, receiver.url)
+    cfg = _config(tmp_path, monkeypatch, leaf, receiver.url, segments=True)
     app, task, port = await _run_app(cfg)
     try:
         report = await run_call(_source(port, client_ctx, account_id=ACCOUNT,
                                         user_id="user-31337"),
-                                talk=0.5, hold=0.4, transfer=True)
+                                talk=0.5, hold=0.4, transfer=True, rekey=True)
         assert await _wait(lambda: receiver.posts), "no vCon delivered"
         await asyncio.sleep(0.3)   # nothing else should arrive
         live = dict(app.sip_server.sessions)
@@ -204,13 +216,14 @@ async def test_synthetic_source_call_with_hold_and_transfer(tmp_path, monkeypatc
     assert [p["sip"] for p in v["parties"]] == [CALLER[1], CALLEE[1], TRANSFER_TARGET[1]]
     assert v["parties"][0]["tel"] == "+13615550123"
 
-    # Audio: four dialogs, each exactly as long as the source's timeline
-    # (talk + telephone-event + hold for segment 1, talk for segment 2).
+    # Audio: four dialogs, each exactly as long as the source's own timeline
+    # for that stream (talk + telephone-event + hold for segment 1, talk for
+    # segment 2).
     assert len(v["dialog"]) == 4
     for k, session in enumerate(v["sessions"]):
-        frames = {_wav_frames(v["dialog"][i]) for i in session["dialog"]}
-        assert frames == {report["expected_samples"][k]}, (k, frames, report)
-    assert report["expected_samples"][0] > report["expected_samples"][1]  # the hold
+        frames = _frames_by_stream(v, session)
+        assert frames == dict(enumerate(report["expected_samples"][k])), (k, frames, report)
+    assert report["expected_samples"][0][0] > report["expected_samples"][1][0]  # the hold
 
     # Lawful basis from the tenant map, covering both Sessions.
     (lb,) = [a for a in v["attachments"] if a["purpose"] == "lawful_basis"]
@@ -231,6 +244,63 @@ async def test_synthetic_source_call_with_hold_and_transfer(tmp_path, monkeypatc
     text = json.dumps(v)
     assert "inline:" in text
     assert not re.search(r"inline:(?!\[redacted\])", text)
+
+
+@pytest.mark.asyncio
+async def test_one_session_through_a_mid_call_reinvite_ends_on_one_bye(tmp_path, monkeypatch):
+    """The source's production call, as it confirmed: one recording session,
+    no transfer segmentation (joining off, the profile's setting), `c=0.0.0.0`
+    throughout, a re-INVITE holding one party (its stream `inactive`, the
+    other still sending), a re-INVITE resuming it, then one BYE. The SRS
+    records both streams on one timeline and emits one vCon at that BYE."""
+    leaf, client_ctx = _pki(tmp_path)
+    receiver = Receiver()
+    await receiver.start()
+    cfg = _config(tmp_path, monkeypatch, leaf, receiver.url)
+    assert cfg.segments.enabled is False
+    app, task, port = await _run_app(cfg)
+    try:
+        report = await run_call(_source(port, client_ctx, account_id=ACCOUNT),
+                                talk=0.5, hold=0.6)
+        # No join window to wait out: the vCon follows the BYE at once.
+        assert await _wait(lambda: receiver.posts, seconds=2.0), "no vCon after the BYE"
+        await asyncio.sleep(0.3)
+        live = dict(app.sip_server.sessions)
+    finally:
+        await _stop(app, task)
+        await receiver.stop()
+
+    assert [r.split()[1] for r in report["final_responses"]] == [
+        "401", "200",   # INVITE, then with credentials
+        "200",          # re-INVITE: one party on hold
+        "200",          # re-INVITE: resumed
+        "200",          # the one BYE
+    ]
+    assert len(report["call_ids"]) == 1 and live == {}
+    assert len(receiver.posts) == 1
+    _, v = receiver.posts[0]
+    jsonschema.validate(instance=v, schema=json.loads(Path(SCHEMA_PATH).read_text()))
+    (session,) = v["sessions"]
+    assert session["session_id"]["remote"] == report["call_ids"][0]
+    assert "sessions" not in session            # no precursor: not segmented
+    assert len(v["dialog"]) == 2
+
+    # One recording per stream, each exactly the source's timeline: the held
+    # party's stream carries the hold as silence, the other kept talking, so
+    # both end up the same length to within a packet or two.
+    (expected,) = report["expected_samples"]
+    frames = _frames_by_stream(v, session)
+    assert frames == {0: expected[0], 1: expected[1]}, (frames, expected)
+    assert frames[0] == frames[1]
+    assert frames[0] >= int((0.5 + 0.6 + 0.5) * 8000) - 2 * 160
+    (lb,) = [a for a in v["attachments"] if a["purpose"] == "lawful_basis"]
+    assert lb["body"]["lawful_basis"] == "contract"
+
+    # The offers said c=0.0.0.0; the SRS recorded media from wherever it came.
+    wire = next(json.loads(a["body"]) for a in v["attachments"]
+                if a["purpose"] == "siprec_wire")
+    assert "c=IN IP4 0.0.0.0" in wire["offer_sdp"]
+    assert "c=IN IP4 0.0.0.0" not in wire["answer_sdp"]
 
 
 @pytest.mark.asyncio

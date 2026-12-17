@@ -30,8 +30,9 @@ server:
 
 access:
   # The source's outbound signalling IPs, supplied at onboarding.
+  # The source sends all SIP from one address, supplied at onboarding.
   allowed_sources:
-    - "192.0.2.0/28"     # placeholder (TEST-NET-1); replace before use
+    - "192.0.2.1/32"     # placeholder (TEST-NET-1); replace before use
   digest:
     enabled: true
     realm: "siprec-srs"
@@ -44,7 +45,9 @@ access:
     sources: []
 
 rtp:
-  # Media is SRTP only (SDES, AES_CM_128_HMAC_SHA1_80, PCMU).
+  # Media is SRTP only (SDES, AES_CM_128_HMAC_SHA1_80), PCMU on the standard
+  # static payload type 0 (PCMA would be 8). The offer's c= line is 0.0.0.0
+  # throughout; media is accepted from whatever address it arrives from.
   srtp: "require"
   port_range_start: 10000
   port_range_end: 20000
@@ -96,8 +99,11 @@ tenants:
 
 # A transfer starts a new SIPREC session (new INVITE, Call-ID and metadata)
 # without a BYE on the previous one; only the session header stays the same.
+# The source confirmed it does not segment calls today: one recording session
+# per call, BYE at the end, re-INVITEs for hold and resume inside it. Joining
+# stays off; turn it on if the source starts a new session per transfer.
 segments:
-  enabled: true
+  enabled: false
   key: "recording_session_id"
   # The values below are operator choices, not published by the source.
   window: 30

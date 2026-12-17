@@ -796,8 +796,10 @@ class SIPRECServer:
         for stream, port in media:
             # Answer with the first payload type we can record (G.711), else
             # echo the offer's first PT so the m-line stays valid. Matched by
-            # the offer's encoding name, not the static number: an offer of
-            # `8` with `a=rtpmap:8 PCMU/8000` is answered `8 PCMU`, never PCMA.
+            # the offer's encoding name, falling back to the static table:
+            # `0` is PCMU and `8` is PCMA unless the offer's rtpmap says
+            # otherwise. The answer never contains the offer's `c=` address:
+            # the SRS only receives, at its own address.
             codecs = stream.get("codecs") or {}
             pt = next((p for p in stream["payload_types"]
                        if codecs.get(p) in ("PCMU", "PCMA")),

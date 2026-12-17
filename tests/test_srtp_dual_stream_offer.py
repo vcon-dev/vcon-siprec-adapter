@@ -1,12 +1,15 @@
 """
-The SRTP offer shape a UCaaS SIPREC source publishes, end to end on loopback.
+The SRTP offer shape a UCaaS SIPREC source sends in production, end to end
+on loopback.
 
-Two `sendonly` m-lines, `RTP/SAVP 8 101`, `a=rtpmap:8 PCMU/8000`, one
+Two `sendonly` m-lines, `RTP/SAVP 0 101`, `a=rtpmap:0 PCMU/8000` (standard
+static types; the source's published example showed `8` named PCMU, which
+its production does not send), `c=IN IP4 0.0.0.0`, one
 `AES_CM_128_HMAC_SHA1_80` key per m-line, telephone-event interleaved with
 audio. Proves:
 
-* the answer has two `recvonly` SAVP m-lines, labels echoed, payload type 8
-  answered as PCMU (not the static PCMA), and a fresh key per m-line;
+* the answer has two `recvonly` SAVP m-lines, labels echoed, payload type 0
+  answered as PCMU, and a fresh key per m-line;
 * each stream decrypts with its own key into its own WAV, decoded as mu-law;
 * telephone-event packets are counted and skipped, not written as audio,
   and the time they cover is kept as silence;
@@ -103,8 +106,8 @@ async def test_dual_sendonly_savp_offer_records_both_streams(tmp_path):
     answer_keys = []
     for m, label in zip(answer, ("1", "2")):
         assert m["profile"] == "RTP/SAVP"
-        assert m["fmts"] == ["8"]
-        assert "rtpmap:8 PCMU/8000" in m["a"], m["a"]
+        assert m["fmts"] == ["0"]
+        assert "rtpmap:0 PCMU/8000" in m["a"], m["a"]
         assert "recvonly" in m["a"]
         assert f"label:{label}" in m["a"]
         (crypto,) = [a for a in m["a"] if a.startswith("crypto:")]
@@ -192,18 +195,60 @@ def _protect(ctx: SRTPContext, packet: bytes) -> bytes:
     return protect(ctx, packet[:12], packet[12:], 0)
 
 
-def test_answer_never_renames_payload_type_8():
-    """Unit form of the PT 8 / PCMU case, no sockets."""
+def _answer_for(sdp_text):
     from siprec_srs.siprec_parser import SIPRECParser
-    cfg = Config()
-    server = SIPRECServer(cfg)
-    streams = SIPRECParser().parse_sdp(
-        src.offer_sdp("10.0.0.1", (4000, 4002), (src.new_inline_key(),) * 2))
-    assert streams[0]["codecs"] == {8: "PCMU", 101: "TELEPHONE-EVENT"}
-    sdp = server._build_sdp_answer("192.0.2.1", [(s, 5000) for s in streams])
-    assert "a=rtpmap:8 PCMU/8000" in sdp
-    assert "PCMA" not in sdp
+    streams = SIPRECParser().parse_sdp(sdp_text)
+    answer = SIPRECServer(Config())._build_sdp_answer(
+        "192.0.2.1", [(s, 5000) for s in streams])
+    return streams, answer
+
+
+def test_answer_keeps_standard_static_types():
+    keys = (src.new_inline_key(),) * 2
+    streams, sdp = _answer_for(src.offer_sdp("10.0.0.1", (4000, 4002), keys))
+    assert streams[0]["codecs"] == {0: "PCMU", 101: "TELEPHONE-EVENT"}
+    assert re.findall(r"m=audio \d+ (\S+) (\S+)", sdp) == [("RTP/SAVP", "0")] * 2
+    assert sdp.count("a=rtpmap:0 PCMU/8000") == 2 and "PCMA" not in sdp
+
+    streams, sdp = _answer_for(src.offer_sdp("10.0.0.1", (4000, 4002), keys,
+                                             codec="PCMA"))
+    assert streams[0]["codecs"] == {8: "PCMA", 101: "TELEPHONE-EVENT"}
     assert re.findall(r"m=audio \d+ (\S+) (\S+)", sdp) == [("RTP/SAVP", "8")] * 2
+    assert sdp.count("a=rtpmap:8 PCMA/8000") == 2 and "PCMU" not in sdp
+
+    # Both offered: the first one we can record is answered.
+    _, sdp = _answer_for("v=0\r\nc=IN IP4 0.0.0.0\r\n"
+                         "m=audio 4000 RTP/AVP 0 8 101\r\na=rtpmap:0 PCMU/8000\r\n"
+                         "a=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\n")
+    assert "m=audio 5000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000" in sdp
+
+
+def test_rtpmap_name_wins_over_a_remapped_static_number():
+    """RFC 4566: the rtpmap names the encoding. An offer that names payload
+    type 8 PCMU is answered and decoded as PCMU. No known source sends this
+    in production, but the rule stays general."""
+    _, sdp = _answer_for("v=0\r\nc=IN IP4 0.0.0.0\r\n"
+                         "m=audio 4000 RTP/AVP 8\r\na=rtpmap:8 PCMU/8000\r\n")
+    assert "a=rtpmap:8 PCMU/8000" in sdp and "PCMA" not in sdp
+
+
+@pytest.mark.parametrize("codecs", [{8: "PCMA"}, {}])
+def test_payload_type_8_is_decoded_as_alaw(codecs):
+    """PCMA on 8, whether the offer maps it or leaves it to the static table."""
+    from siprec_srs.rtp_recorder import RTPRecorder
+
+    class _Wave:
+        frames = b""
+
+        def writeframes(self, b):
+            _Wave.frames += b
+    rec = RTPRecorder("s", "/dev/null", payload_codecs=codecs)
+    rec._wave = _Wave()
+    payload = src.mulaw_tone()
+    rec.handle_packet(src.rtp_header(1, 160, 0x1234, pt=8) + payload, now=0.0)
+    assert rec.codec == "PCMA"
+    assert _Wave.frames == audioop.alaw2lin(payload, 2)
+    assert _Wave.frames != audioop.ulaw2lin(payload, 2)
 
 
 def test_static_type_without_rtpmap_falls_back():
