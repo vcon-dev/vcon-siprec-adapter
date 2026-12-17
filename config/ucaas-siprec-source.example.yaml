@@ -39,6 +39,9 @@ access:
     password: null          # set SIPREC_DIGEST_PASSWORD
     nonce_ttl: 300
     algorithms: ["MD5"]
+    # When this SRS also serves an SRC that has no credentials, list only
+    # this source's addresses here, so the other is not challenged.
+    sources: []
 
 rtp:
   # Media is SRTP only (SDES, AES_CM_128_HMAC_SHA1_80, PCMU).

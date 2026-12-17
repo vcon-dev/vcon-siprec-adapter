@@ -51,6 +51,12 @@ class DigestAuthConfig:
     Requests inside a dialog that was authenticated are not challenged again.
     They must come from the INVITE's source address, or, when an allowlist
     is set, from any allowlisted source.
+
+    `sources` (IPs or CIDRs), optional: when set, only INVITEs from those
+    sources are challenged; every other allowlisted source is admitted
+    without credentials. Empty (the default) challenges every source. It
+    requires `access.allowed_sources`, or any unlisted address would skip
+    digest entirely.
     """
     enabled: bool = False
     realm: str = "siprec-srs"
@@ -61,6 +67,7 @@ class DigestAuthConfig:
     nonce_ttl: int = 300
     # Offered in this order (RFC 8760): "SHA-256", "MD5".
     algorithms: List[str] = field(default_factory=lambda: ["MD5"])
+    sources: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -222,11 +229,19 @@ class TenantEntry:
     inherited from the global `lawful_basis` section: a tenant without one
     is quarantined. `webhook_endpoints`, if set, replace the global ones for
     this tenant's vCons; storage goes under `<storage.local_path>/<tenant_id>`.
+
+    `sources` (IPs or CIDRs), optional, ties the entry to the SRCs that may
+    use it. A call that carries no tenant key gets this entry only if it
+    comes from one of these sources: that is how an SRC whose metadata has
+    no tenant key at all is given a tenant. A call that carries the entry's
+    key from any other source is quarantined. Empty (the default): the entry
+    is matched by key alone, from any source, as before.
     """
     tenant_id: str
     lawful_basis: Optional[LawfulBasisConfig] = None
     webhook_endpoints: Optional[List[WebhookEndpoint]] = None
     active: bool = True
+    sources: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -470,6 +485,7 @@ class ConfigManager:
                 or os.getenv('SIPREC_DIGEST_PASSWORD'),
                 nonce_ttl=digest_data.get('nonce_ttl', DigestAuthConfig.nonce_ttl),
                 algorithms=[a.upper() for a in digest_data.get('algorithms') or ["MD5"]],
+                sources=[str(x) for x in digest_data.get('sources') or []],
             ),
         )
 
@@ -567,6 +583,7 @@ class ConfigManager:
                 webhook_endpoints=[self._parse_endpoint(e) for e in endpoints]
                 if endpoints is not None else None,
                 active=bool(entry.get('active', True)),
+                sources=[str(x) for x in entry.get('sources') or []],
             )
         config.tenants = TenancyConfig(
             enabled=bool(td.get('enabled', False)),
@@ -684,6 +701,15 @@ class ConfigManager:
                     errors.append(f"Unsupported access.digest algorithm: {alg}")
             if digest.nonce_ttl <= 0:
                 errors.append("access.digest.nonce_ttl must be positive")
+        for src in digest.sources:
+            try:
+                ipaddress.ip_network(src, strict=False)
+            except ValueError:
+                errors.append(f"Invalid access.digest.sources entry: {src}")
+        if digest.sources and not config.access.allowed_sources:
+            # Without an allowlist every address outside digest.sources would
+            # be admitted with no credentials at all.
+            errors.append("access.digest.sources needs access.allowed_sources")
 
         # Metadata identifiers, tenant map.
         for name, source in config.metadata.identifiers.items():
@@ -708,6 +734,11 @@ class ConfigManager:
                         entry.lawful_basis.lawful_basis not in LAWFUL_BASES:
                     errors.append(f"tenants.map.{key}: unknown lawful_basis "
                                   f"{entry.lawful_basis.lawful_basis!r}")
+                for src in entry.sources:
+                    try:
+                        ipaddress.ip_network(src, strict=False)
+                    except ValueError:
+                        errors.append(f"tenants.map.{key}: invalid sources entry: {src}")
         if config.segments.enabled:
             if not config.segments.key:
                 errors.append("segments.enabled needs segments.key")

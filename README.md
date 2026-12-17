@@ -216,6 +216,7 @@ RFC 3261.
 | `server.tls_client_names` | Also require the client certificate's CN or a DNS SAN to be one of these. Use it when the client CA is a public one. |
 | `access.allowed_sources` | IPs and CIDRs. A request from any other source gets `403 Forbidden`. |
 | `access.digest` | Digest auth on dialog-creating INVITEs: `401 Unauthorized` with a `WWW-Authenticate` challenge (MD5 and/or SHA-256, `qop=auth`). Wrong credentials are challenged again; an expired nonce is challenged with `stale=TRUE`; a replayed nonce count is refused. In-dialog requests (re-INVITE, BYE) are not challenged; they must come from the INVITE's source address, or from any allowlisted source when `access.allowed_sources` is set. The password comes from `SIPREC_DIGEST_PASSWORD`. |
+| `access.digest.sources` | Optional. Only INVITEs from these IPs or CIDRs are challenged; other allowlisted sources are admitted without credentials, so an SRS can serve one SRC that authenticates and one that cannot. Empty: every source is challenged. Requires `access.allowed_sources`. |
 | `server.max_sessions` | A new INVITE beyond this many live sessions gets `503 Service Unavailable` with `Retry-After`, so an SRC with SRV failover moves to its next target. |
 
 CRLF keepalives (RFC 5626) on TCP and TLS connections get a CRLF pong.
@@ -239,6 +240,14 @@ in `tenants.map`. A known, active tenant's vCon is stored under
 `webhook_endpoints` if set (else the global ones) with an `X-Tenant-ID`
 header, and carries **that tenant's** `lawful_basis`. There is no default
 tenant.
+
+A map entry may list `sources` (IPs or CIDRs). A call whose metadata carries
+no tenant key gets that entry only if it comes from one of those sources, and
+a call from any other source never gets it, even one that names its key. That
+is how an SRC with no tenant key in its metadata shares an SRS with one that
+has one: the first is tied to its addresses, the second's accounts are
+looked up by key. A keyless call from an untied source, or one tied to
+several entries, is quarantined.
 
 **The SRS never emits a vCon without a `lawful_basis` attachment and never
 invents one.** A call with no applicable basis (tenancy off and no global

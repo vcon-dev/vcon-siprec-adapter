@@ -40,6 +40,10 @@ access:
     nonce_ttl: 300
     # Offered in order (RFC 8760). Most SRCs support MD5 only.
     algorithms: ["MD5"]
+    # Optional. IPs or CIDRs whose INVITEs are challenged; every other
+    # allowlisted source is admitted without credentials. Empty: every
+    # source is challenged. Requires allowed_sources.
+    sources: []
 
 storage:
   local_path: "./vcons"
@@ -151,6 +155,10 @@ tenants:
   #     active: true
   #     lawful_basis: {lawful_basis: "contract", purposes: ["recording"]}
   #     webhook_endpoints: [{url: "https://tenant-a.example/vcons"}]
+  #     # Optional. Ties the entry to these SRC addresses: a call with no
+  #     # tenant key from one of them gets this tenant, and the entry is
+  #     # never used for a call from anywhere else.
+  #     sources: ["192.0.2.10", "192.0.2.11"]
 
 # Join the SIPREC sessions of one logical call into one vCon (off by
 # default). For SRCs that open a new session per transfer segment and keep

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 
 from .config import Config, LawfulBasisConfig, TenantEntry
+from .sip_auth import SourceAllowlist
 
 logger = logging.getLogger(__name__)
 
@@ -46,8 +47,21 @@ def _basis_usable(lb: Optional[LawfulBasisConfig]) -> bool:
     return bool(lb and lb.enabled and lb.lawful_basis)
 
 
-def decide(config: Config, identifiers: Mapping[str, str]) -> TenantDecision:
-    """Which tenant and lawful basis apply, or why the call is quarantined."""
+def _from(entry: TenantEntry, source_ip: Optional[str]) -> bool:
+    """True when the entry may be used for a call from `source_ip`."""
+    return not entry.sources or SourceAllowlist(entry.sources).allows(source_ip)
+
+
+def decide(config: Config, identifiers: Mapping[str, str],
+           source_ip: Optional[str] = None) -> TenantDecision:
+    """Which tenant and lawful basis apply, or why the call is quarantined.
+
+    `source_ip` is the address the call's INVITE came from. It matters only
+    for map entries that list `sources`: such an entry is used for a call
+    that carries no tenant key and comes from one of them, and never for a
+    call from anywhere else. Without `sources` anywhere in the map the
+    result is the same as matching by key alone.
+    """
     tenancy = config.tenants
     if not tenancy.enabled:
         if _basis_usable(config.lawful_basis):
@@ -56,11 +70,24 @@ def decide(config: Config, identifiers: Mapping[str, str]) -> TenantDecision:
         return TenantDecision(False, "no lawful basis configured")
 
     key = identifiers.get(tenancy.key or "")
-    if not key:
-        return TenantDecision(False, f"tenant key {tenancy.key!r} missing from metadata")
-    entry = tenancy.map.get(key)
-    if entry is None:
-        return TenantDecision(False, "unknown tenant", tenant_key=key)
+    if key:
+        entry = tenancy.map.get(key)
+        if entry is None:
+            return TenantDecision(False, "unknown tenant", tenant_key=key)
+        if not _from(entry, source_ip):
+            return TenantDecision(False, "tenant not allowed from this source",
+                                  tenant_key=key)
+    else:
+        # No tenant key in the metadata: only an entry tied to this source
+        # can apply. Never a default, never a guess between several.
+        matches = [(k, e) for k, e in tenancy.map.items()
+                   if e.sources and source_ip and _from(e, source_ip)]
+        if not matches:
+            return TenantDecision(
+                False, f"tenant key {tenancy.key!r} missing from metadata")
+        if len(matches) > 1:
+            return TenantDecision(False, "source matches several tenants")
+        key, entry = matches[0]
     if not entry.active:
         return TenantDecision(False, "tenant inactive", tenant=entry, tenant_key=key)
     if not _basis_usable(entry.lawful_basis):
