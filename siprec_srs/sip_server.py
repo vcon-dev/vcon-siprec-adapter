@@ -176,6 +176,9 @@ class SIPRECServer:
             self.digest = DigestAuthenticator(
                 digest.realm, digest.username, digest.password,
                 nonce_ttl=digest.nonce_ttl, algorithms=digest.algorithms)
+        # Sources whose INVITEs are challenged. Empty: every source is.
+        self.digest_sources = SourceAllowlist(
+            getattr(digest, "sources", None) or () if digest is not None else ())
         # Counters for /metrics and tests.
         self.access_stats: Dict[str, int] = {
             "forbidden_source": 0, "auth_challenged": 0, "auth_failed": 0,
@@ -235,7 +238,9 @@ class SIPRECServer:
                     ", ".join(opened) or "nothing",
                     f"{len(self.allowlist.networks)} entr(ies)"
                     if self.allowlist.enabled else "off",
-                    "on" if self.digest else "off")
+                    ("on for " + f"{len(self.digest_sources.networks)} source entr(ies)"
+                     if self.digest_sources.enabled else "on for every source")
+                    if self.digest else "off")
 
     async def stop(self):
         if self._idle_task is not None:
@@ -387,7 +392,11 @@ class SIPRECServer:
                                  extra_headers=[("Retry-After", "30")]))
             return False
 
-        if self.digest is not None:
+        if self.digest is not None and (peer_ip is None
+                                        or self.digest_sources.allows(peer_ip)):
+            # `allows` is True for every source when digest.sources is empty,
+            # so without that key every INVITE is challenged, as before. A
+            # source that cannot be told is challenged too.
             result = self.digest.verify("INVITE", msg.ruri, msg.get("Authorization"))
             if not result.ok:
                 if msg.get("Authorization"):

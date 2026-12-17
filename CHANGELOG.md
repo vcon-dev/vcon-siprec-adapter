@@ -7,7 +7,26 @@ project loosely follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 > Test counts inside dated entries below are point-in-time figures for
-> that entry. The suite currently collects **257 tests**.
+> that entry. The suite currently collects **274 tests**.
+
+### 2026-12-17 Per-source digest and per-source tenants
+
+For one SRS shared by an SRC that authenticates and carries a tenant key,
+and an SRC that has neither. Both keys are optional; a config without them
+behaves exactly as before.
+
+- **`access.digest.sources`** (IPs or CIDRs): only INVITEs from these
+  sources are challenged. Other allowlisted sources are admitted without
+  credentials. Empty: every source is challenged, as before. Validation
+  requires `access.allowed_sources` with it, since any other address would
+  otherwise skip digest. A source the server cannot identify is challenged.
+- **`tenants.map.<key>.sources`** (IPs or CIDRs): a call with no tenant key
+  gets this entry only from one of these sources, and the entry is never
+  used for a call from any other source, even one that names its key
+  (`tenant not allowed from this source`). A keyless call from an untied
+  source is quarantined as before; one tied to several entries is
+  quarantined (`source matches several tenants`). `decide()` takes the
+  call's `source_ip`, which the pipeline passes from the INVITE.
 
 ### 2026-12-14 Synthetic SIPREC source, end-to-end test
 

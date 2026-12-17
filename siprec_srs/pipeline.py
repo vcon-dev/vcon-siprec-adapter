@@ -110,7 +110,8 @@ class SessionPipeline:
             for name, value in ids.items():
                 identifiers.setdefault(name, value)
 
-        decision = decide(self.config, identifiers)
+        decision = decide(self.config, identifiers,
+                          source_ip=getattr(session, 'source_ip', None))
         tenancy = self.config.tenants
         if tenancy.enabled and decision.deliver:
             keys = {ids.get(tenancy.key) for _, ids, _ in per_segment}
