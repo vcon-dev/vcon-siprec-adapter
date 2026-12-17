@@ -217,7 +217,7 @@ def _talk(answer, keys, n=10):
     for m, key, ssrc in zip(answer, keys, (7, 8)):
         ctx = SRTPContext(src.SUITE, key)
         for seq in range(n):
-            hdr = struct.pack(">BBHII", 0x80, 8, seq, seq * 160, ssrc)
+            hdr = struct.pack(">BBHII", 0x80, src.PT_AUDIO, seq, seq * 160, ssrc)
             rtp.sendto(_protect(ctx, hdr, src.mulaw_tone(), 0), ("127.0.0.1", m["port"]))
     rtp.close()
 
@@ -319,17 +319,22 @@ def test_segments_config_parses_and_validates(tmp_path):
     assert not mgr.validate_config(cfg)
 
 
-def test_profile_example_joins_on_the_session_header(monkeypatch, tmp_path):
+def test_profile_example_leaves_joining_off_but_ready(monkeypatch, tmp_path):
+    """The source confirmed one session per call with a BYE at the end, so the
+    profile leaves joining off; turned on, it joins on the session header."""
     monkeypatch.setenv("SIPREC_DIGEST_PASSWORD", "x")
     path = Path(__file__).resolve().parent.parent / "config" / "ucaas-siprec-source.example.yaml"
     mgr = ConfigManager()
     cfg = mgr.load_from_file(str(path))
-    assert cfg.segments.enabled and cfg.segments.end_previous
+    assert cfg.segments.enabled is False
     assert cfg.metadata.identifiers[cfg.segments.key] == f"header:{src.SESSION_HEADER}"
-    # Everything the profile turns on is consistent (cert paths aside).
+    # Everything the profile sets is consistent (cert paths aside), with
+    # joining off and with it on.
     cfg.server.tls_cert = cfg.server.tls_key = None
     cfg.server.transports = ["udp"]
     cfg.storage.local_path = str(tmp_path / "v")
+    assert mgr.validate_config(cfg)
+    cfg.segments.enabled = True
     assert mgr.validate_config(cfg)
 
 

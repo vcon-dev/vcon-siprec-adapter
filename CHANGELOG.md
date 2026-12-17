@@ -7,7 +7,37 @@ project loosely follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 > Test counts inside dated entries below are point-in-time figures for
-> that entry. The suite currently collects **274 tests**.
+> that entry. The suite currently collects **280 tests**.
+
+### 2026-12-17 The UCaaS source's confirmed call shape
+
+The source confirmed its production shape, which differs from the example in
+its documentation. Nothing in the SRS changes behaviour; the synthetic
+source, the profile example and the tests now match the confirmed shape.
+
+- **Payload types are the standard static ones**: PCMU on 0, PCMA on 8. The
+  documented example paired 8 with `PCMU/8000`; production does not. The
+  synthetic source offers `0 101` with `a=rtpmap:0 PCMU/8000` (`--codec
+  PCMA` offers 8). Tests show 0 answered and decoded as PCMU, 8 answered
+  and decoded as PCMA whether or not the offer maps it, and an offer of both
+  answered on 0. The rtpmap still names the encoding (RFC 4566), so a
+  remapped static number is still decoded by its name.
+- **`c=IN IP4 0.0.0.0` in every offer**, initial, hold and resume. Tests show
+  it is read neither as a hold (direction comes from the direction
+  attributes only) nor as a media address: the answer carries the SRS's own
+  address, and media is recorded from whatever address it arrives from,
+  including a new source port mid-call.
+- **Hold pauses one party**: a re-INVITE sets that stream to `a=inactive`
+  while the other stays `a=sendonly`; resume sets it back. Tested on a bare
+  server and through the app: one recorder per stream, the paused stream's
+  gap as silence, both streams exactly as long as the source's timeline.
+- **One session per call, one BYE**: the profile example now has segment
+  joining off. A new end-to-end test runs a call through a one-sided hold
+  and resume to a single BYE and gets one vCon with one Session at once.
+- The synthetic source stamps every packet from one sampling clock per call
+  (whole 20 ms slots), keeps per-stream state, holds one party while the
+  other talks, and resumes without a rekey unless `--rekey` is given. Its
+  report gives the expected WAV length per stream.
 
 ### 2026-12-17 Per-source digest and per-source tenants
 

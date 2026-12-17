@@ -33,11 +33,11 @@ _STATIC_PT = {0: "PCMU", 8: "PCMA", 9: "G722"}
 def payload_codecs(stream: Dict[str, Any]) -> Dict[int, str]:
     """{payload type: upper-case encoding name} for one parsed m-line.
 
-    The offer's `a=rtpmap` wins over the RFC 3551 static table. An SRC can
-    pair a static number with a different encoding name (one published
-    SIPREC offer maps payload type 8, statically PCMA, to `PCMU/8000`), and
-    decoding by number alone would then play mu-law audio through the
-    A-law decoder. Static types with no rtpmap fall back to the table.
+    The offer's `a=rtpmap` names the encoding (RFC 4566) and wins over the
+    RFC 3551 static table, so an offer that pairs a static number with
+    another encoding is still decoded correctly. Production SRCs use the
+    standard pairs (PCMU on 0, PCMA on 8). Static types with no rtpmap fall
+    back to the table.
     """
     out: Dict[int, str] = {}
     for pt in stream.get("payload_types", []):
